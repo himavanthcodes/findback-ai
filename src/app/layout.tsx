@@ -4,9 +4,20 @@ import { AuthProvider } from "@/components/AuthProvider";
 import { Navbar } from "@/components/Navbar";
 
 export const metadata: Metadata = {
-  title: "FindBack AI — Intelligent Lost & Found Detective",
+  title: {
+    default: "FindBack AI — Intelligent Lost & Found Detective",
+    template: "%s | FindBack AI",
+  },
   description:
     "Lost something? Let AI find the connection. Multimodal lost-and-found matching, secure ownership verification, and agentic item recovery.",
+  applicationName: "FindBack AI",
+  icons: {
+    icon: [
+      { url: "/favicon.ico", sizes: "16x16 32x32", type: "image/x-icon" },
+      { url: "/icon.svg", type: "image/svg+xml" },
+    ],
+    shortcut: "/favicon.ico",
+  },
 };
 
 export default function RootLayout({
