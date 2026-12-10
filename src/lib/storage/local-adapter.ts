@@ -24,6 +24,9 @@ import {
 import type {
   AtomicClaimDecisionResult,
   AtomicClaimReservationResult,
+  AtomicDeleteReportResult,
+  AtomicEvaluationResult,
+  AtomicWithdrawReportResult,
   ReportFilter,
   StorageAdapter,
   StorageDiagnostics,
@@ -480,55 +483,287 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     claimId: string;
     expectedAttemptCount: number;
     evaluation: VerificationEvaluation;
-  }): Promise<ClaimRecord> {
+  }): Promise<AtomicEvaluationResult> {
     return this.withWriteLock((db) => {
       const idx = db.claims.findIndex((c) => c.id === params.claimId);
       if (idx === -1) {
         throw new WorkflowTransactionError("Claim record not found.", 404);
       }
       const claim = db.claims[idx];
-      const now = new Date().toISOString();
-      // Preserve existing status if another decision happened concurrently, otherwise advance to claim_review
-      const nextStatus =
-        claim.status === "verification_pending" || claim.status === "claim_review"
-          ? "claim_review"
-          : claim.status;
+      // Discard stale out-of-order evaluations or evaluations arriving after terminal claim decisions
+      if (
+        claim.attemptCount !== params.expectedAttemptCount ||
+        (claim.status !== "verification_pending" &&
+          claim.status !== "claim_review")
+      ) {
+        return { applied: false, claim };
+      }
 
+      const now = new Date().toISOString();
       const updated: ClaimRecord = {
         ...claim,
         evaluation: params.evaluation,
-        status: nextStatus,
+        status: "claim_review",
         updatedAt: now,
       };
       db.claims[idx] = updated;
 
-      if (nextStatus === "claim_review") {
-        const mIdx = db.matches.findIndex((m) => m.id === claim.matchId);
-        if (mIdx !== -1 && db.matches[mIdx].status === "verification_pending") {
-          db.matches[mIdx] = {
-            ...db.matches[mIdx],
-            status: "claim_review",
+      const mIdx = db.matches.findIndex((m) => m.id === claim.matchId);
+      if (mIdx !== -1 && db.matches[mIdx].status === "verification_pending") {
+        db.matches[mIdx] = {
+          ...db.matches[mIdx],
+          status: "claim_review",
+          updatedAt: now,
+        };
+      }
+      const lIdx = db.reports.findIndex((r) => r.id === claim.lostReportId);
+      if (
+        lIdx !== -1 &&
+        isReportTransitionAllowed(db.reports[lIdx].status, "claim_review")
+      ) {
+        db.reports[lIdx] = {
+          ...db.reports[lIdx],
+          status: "claim_review",
+          updatedAt: now,
+        };
+      }
+      const fIdx = db.reports.findIndex((r) => r.id === claim.foundReportId);
+      if (
+        fIdx !== -1 &&
+        isReportTransitionAllowed(db.reports[fIdx].status, "claim_review")
+      ) {
+        db.reports[fIdx] = {
+          ...db.reports[fIdx],
+          status: "claim_review",
+          updatedAt: now,
+        };
+      }
+      return { applied: true, claim: updated };
+    });
+  }
+
+  async withdrawReportAtomic(params: {
+    reportId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+  }): Promise<AtomicWithdrawReportResult> {
+    return this.withWriteLock((db) => {
+      const rIdx = db.reports.findIndex((r) => r.id === params.reportId);
+      if (rIdx === -1) {
+        throw new WorkflowTransactionError("Report not found.", 404);
+      }
+      const existing = db.reports[rIdx];
+      if (existing.userId !== params.actorId) {
+        throw new WorkflowTransactionError(
+          "Only the report owner can withdraw this report.",
+          403
+        );
+      }
+      if (
+        existing.isDemo &&
+        params.actorDemoWorkspaceId !== undefined &&
+        (existing.demoWorkspaceId || "") !== params.actorDemoWorkspaceId
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents withdrawing this report.",
+          403
+        );
+      }
+      if (existing.status === "approved" || existing.status === "recovered") {
+        throw new WorkflowTransactionError(
+          "Approved or recovered reports cannot be withdrawn; archive instead.",
+          409
+        );
+      }
+
+      const relatedMatches = db.matches.filter(
+        (m) => m.lostReportId === existing.id || m.foundReportId === existing.id
+      );
+      const relatedMatchIds = new Set(relatedMatches.map((m) => m.id));
+      const approvedOrRecoveredClaim = db.claims.find(
+        (c) =>
+          relatedMatchIds.has(c.matchId) &&
+          (c.status === "approved" || c.status === "recovered")
+      );
+      if (approvedOrRecoveredClaim) {
+        throw new WorkflowTransactionError(
+          "Approved or recovered claims exist on this report; archive instead.",
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const cancelledClaimIds: string[] = [];
+      for (let i = 0; i < db.claims.length; i += 1) {
+        const c = db.claims[i];
+        if (
+          relatedMatchIds.has(c.matchId) &&
+          (c.status === "verification_pending" || c.status === "claim_review")
+        ) {
+          db.claims[i] = {
+            ...c,
+            status: "cancelled",
+            decisionNote: "Parent report withdrawn by owner.",
             updatedAt: now,
           };
-        }
-        const lIdx = db.reports.findIndex((r) => r.id === claim.lostReportId);
-        if (lIdx !== -1 && isReportTransitionAllowed(db.reports[lIdx].status, "claim_review")) {
-          db.reports[lIdx] = {
-            ...db.reports[lIdx],
-            status: "claim_review",
-            updatedAt: now,
-          };
-        }
-        const fIdx = db.reports.findIndex((r) => r.id === claim.foundReportId);
-        if (fIdx !== -1 && isReportTransitionAllowed(db.reports[fIdx].status, "claim_review")) {
-          db.reports[fIdx] = {
-            ...db.reports[fIdx],
-            status: "claim_review",
-            updatedAt: now,
-          };
+          cancelledClaimIds.push(c.id);
         }
       }
-      return updated;
+
+      const cancelledMatchIds: string[] = [];
+      const counterpartIds = new Set<string>();
+      for (let i = 0; i < db.matches.length; i += 1) {
+        const m = db.matches[i];
+        if (
+          relatedMatchIds.has(m.id) &&
+          m.status !== "approved" &&
+          m.status !== "recovered" &&
+          m.status !== "cancelled"
+        ) {
+          db.matches[i] = { ...m, status: "cancelled", updatedAt: now };
+          cancelledMatchIds.push(m.id);
+          counterpartIds.add(
+            m.lostReportId === existing.id ? m.foundReportId : m.lostReportId
+          );
+        }
+      }
+
+      for (const otherId of counterpartIds) {
+        const oIdx = db.reports.findIndex((r) => r.id === otherId);
+        if (oIdx === -1) continue;
+        const other = db.reports[oIdx];
+        if (
+          !other.isArchived &&
+          other.status !== "approved" &&
+          other.status !== "recovered" &&
+          other.status !== "cancelled"
+        ) {
+          const stillOpen = db.matches.some(
+            (om) =>
+              (om.lostReportId === other.id || om.foundReportId === other.id) &&
+              om.status !== "cancelled" &&
+              om.status !== "rejected" &&
+              om.status !== "dismissed"
+          );
+          if (!stillOpen && other.status !== "reported") {
+            db.reports[oIdx] = { ...other, status: "reported", updatedAt: now };
+          }
+        }
+      }
+
+      const withdrawn: ReportRecord = {
+        ...existing,
+        status: "cancelled",
+        updatedAt: now,
+      };
+      db.reports[rIdx] = withdrawn;
+
+      return {
+        report: withdrawn,
+        cancelledMatchIds,
+        cancelledClaimIds,
+      };
+    });
+  }
+
+  async deleteReportAtomic(params: {
+    reportId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+  }): Promise<AtomicDeleteReportResult> {
+    return this.withWriteLock((db) => {
+      const rIdx = db.reports.findIndex((r) => r.id === params.reportId);
+      if (rIdx === -1) {
+        throw new WorkflowTransactionError("Report not found.", 404);
+      }
+      const existing = db.reports[rIdx];
+      if (existing.userId !== params.actorId) {
+        throw new WorkflowTransactionError(
+          "Only the report owner can delete this report.",
+          403
+        );
+      }
+      if (
+        existing.isDemo &&
+        params.actorDemoWorkspaceId !== undefined &&
+        (existing.demoWorkspaceId || "") !== params.actorDemoWorkspaceId
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents deleting this report.",
+          403
+        );
+      }
+      if (existing.status === "approved" || existing.status === "recovered") {
+        throw new WorkflowTransactionError(
+          "Approved or recovered reports cannot be deleted to preserve recovery records; archive instead.",
+          409
+        );
+      }
+
+      const relatedMatches = db.matches.filter(
+        (m) => m.lostReportId === existing.id || m.foundReportId === existing.id
+      );
+      const relatedMatchIds = new Set(relatedMatches.map((m) => m.id));
+      const activeClaim = db.claims.find(
+        (c) =>
+          relatedMatchIds.has(c.matchId) &&
+          c.status !== "rejected" &&
+          c.status !== "cancelled"
+      );
+      if (activeClaim) {
+        throw new WorkflowTransactionError(
+          "This report has an active claim. Withdraw or cancel the claim before deleting.",
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const counterpartIds = new Set(
+        relatedMatches.map((m) =>
+          m.lostReportId === existing.id ? m.foundReportId : m.lostReportId
+        )
+      );
+
+      db.matches = db.matches.filter((m) => !relatedMatchIds.has(m.id));
+      const beforeClaims = db.claims.length;
+      db.claims = db.claims.filter((c) => !relatedMatchIds.has(c.matchId));
+      const deletedClaims = beforeClaims - db.claims.length;
+
+      db.notifications = db.notifications.filter(
+        (n) => n.relatedReportId !== existing.id
+      );
+
+      for (const otherId of counterpartIds) {
+        const oIdx = db.reports.findIndex((r) => r.id === otherId);
+        if (oIdx === -1) continue;
+        const other = db.reports[oIdx];
+        if (!other.isArchived && other.status === "potential_match") {
+          const stillOpen = db.matches.some(
+            (om) =>
+              (om.lostReportId === other.id || om.foundReportId === other.id) &&
+              om.status !== "dismissed" &&
+              om.status !== "rejected" &&
+              om.status !== "cancelled"
+          );
+          if (!stillOpen && isReportTransitionAllowed(other.status, "reported")) {
+            db.reports[oIdx] = { ...other, status: "reported", updatedAt: now };
+          }
+        }
+      }
+
+      if (existing.imageId) {
+        db.images = db.images.filter((img) => img.id !== existing.imageId);
+      }
+      db.reports = db.reports.filter((r) => r.id !== existing.id);
+
+      return {
+        deletedMatches: relatedMatches.length,
+        deletedClaims,
+        deletedImageId: existing.imageId,
+        reportItemName: existing.itemName,
+        isDemo: Boolean(existing.isDemo),
+        demoWorkspaceId: existing.demoWorkspaceId,
+      };
     });
   }
 

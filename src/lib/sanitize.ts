@@ -2,6 +2,7 @@ import { hasSensitiveDocumentKeywords } from "./ai/deterministic";
 import type {
   AgentEventRecord,
   ClaimRecord,
+  MatchRecord,
   PublicUser,
   ReportRecord,
   SanitizedClaim,
@@ -34,15 +35,22 @@ export function isReportEffectivelySensitive(report: ReportRecord): boolean {
   const keywordMatch = hasSensitiveDocumentKeywords(
     `${report.itemName} ${report.description} ${report.additionalInfo}`
   );
+  // Conservative privacy default: any uploaded image not yet classified successfully by Gemini
+  // (pending, failed, degraded/unavailable, or missing completed AI extraction) remains restricted.
+  const imageUnclassified =
+    Boolean(report.imageId) &&
+    (report.aiAnalysisStatus === "pending" ||
+      report.aiAnalysisStatus === "failed" ||
+      report.aiAnalysisStatus === "degraded" ||
+      report.extractedAttributes?.source !== "gemini");
+
   return (
     report.isSensitiveDocument ||
     Boolean(report.userMarkedSensitive) ||
     report.category === "id_cards_documents" ||
     Boolean(report.extractedAttributes?.suggestedSensitive) ||
     keywordMatch ||
-    (Boolean(report.imageId) &&
-      (report.aiAnalysisStatus === "pending" ||
-        report.aiAnalysisStatus === "failed"))
+    imageUnclassified
   );
 }
 
@@ -154,6 +162,53 @@ export function sanitizeClaimForViewer(
       isFinder || (isClaimant && isApprovedOrRecovered)
         ? claim.handoverInstructions
         : null,
+  };
+}
+
+/**
+ * Sanitizes match explanations so raw Gemini visual rationale is redacted
+ * when either underlying image is sensitive/restricted/unclassified for the viewer.
+ */
+export function sanitizeMatchForViewer(
+  match: MatchRecord,
+  lostReport: ReportRecord | null,
+  foundReport: ReportRecord | null,
+  viewerId: string | null,
+  isApprovedClaimant = false
+): MatchRecord {
+  const lostRestricted = Boolean(
+    lostReport &&
+      lostReport.imageId &&
+      isReportEffectivelySensitive(lostReport) &&
+      viewerId !== lostReport.userId &&
+      !isApprovedClaimant
+  );
+  const foundRestricted = Boolean(
+    foundReport &&
+      foundReport.imageId &&
+      isReportEffectivelySensitive(foundReport) &&
+      viewerId !== foundReport.userId &&
+      !isApprovedClaimant
+  );
+
+  if (!lostRestricted && !foundRestricted) {
+    return match;
+  }
+
+  return {
+    ...match,
+    explanation: match.explanation.replace(
+      /Visual similarity (\d+%)\s*\([^)]*\)/g,
+      "Visual similarity $1 (visual details protected for restricted item)"
+    ),
+    ...(match.imageComparisonNote
+      ? {
+          imageComparisonNote:
+            match.imageComparisonStatus === "completed"
+              ? "Visual comparison completed (protected item details hidden)."
+              : match.imageComparisonNote,
+        }
+      : {}),
   };
 }
 

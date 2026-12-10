@@ -26,6 +26,9 @@ import {
 import type {
   AtomicClaimDecisionResult,
   AtomicClaimReservationResult,
+  AtomicDeleteReportResult,
+  AtomicEvaluationResult,
+  AtomicWithdrawReportResult,
   ReportFilter,
   StorageAdapter,
   StorageDiagnostics,
@@ -365,8 +368,9 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     collection: string,
     field: string,
     value: string | boolean,
-    limit = 300,
-    transaction?: string
+    limit = 250,
+    transaction?: string,
+    offset = 0
   ): Promise<T[]> {
     const typedValue =
       typeof value === "boolean"
@@ -389,6 +393,7 @@ export class FirestoreStorageAdapter implements StorageAdapter {
                 value: typedValue,
               },
             },
+            ...(offset > 0 ? { offset } : {}),
             limit,
           },
         }),
@@ -402,6 +407,36 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       }
     }
     return results;
+  }
+
+  /**
+   * Paginates targeted single-field queries in bounded 250-doc batches (up to maxTotal)
+   * so security-sensitive checks, claims, matches, and deletion never silently omit records.
+   */
+  private async queryAllEqual<T>(
+    collection: string,
+    field: string,
+    value: string | boolean,
+    transaction?: string,
+    maxTotal = 2500
+  ): Promise<T[]> {
+    const batchSize = 250;
+    const all: T[] = [];
+    let offset = 0;
+    while (all.length < maxTotal) {
+      const batch = await this.queryEqual<T>(
+        collection,
+        field,
+        value,
+        batchSize,
+        transaction,
+        offset
+      );
+      all.push(...batch);
+      if (batch.length < batchSize) break;
+      offset += batch.length;
+    }
+    return all;
   }
 
   async findUserByEmail(email: string): Promise<UserRecord | null> {
@@ -461,32 +496,28 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   async listReports(filter?: ReportFilter): Promise<ReportRecord[]> {
     let list: ReportRecord[];
     if (filter?.userId) {
-      list = await this.queryEqual<ReportRecord>(
+      list = await this.queryAllEqual<ReportRecord>(
         "reports",
         "userId",
-        filter.userId,
-        400
+        filter.userId
       );
     } else if (filter?.demoWorkspaceId) {
-      list = await this.queryEqual<ReportRecord>(
+      list = await this.queryAllEqual<ReportRecord>(
         "reports",
         "demoWorkspaceId",
-        filter.demoWorkspaceId,
-        400
+        filter.demoWorkspaceId
       );
     } else if (filter?.type) {
-      list = await this.queryEqual<ReportRecord>(
+      list = await this.queryAllEqual<ReportRecord>(
         "reports",
         "type",
-        filter.type,
-        400
+        filter.type
       );
     } else if (filter?.category) {
-      list = await this.queryEqual<ReportRecord>(
+      list = await this.queryAllEqual<ReportRecord>(
         "reports",
         "category",
-        filter.category,
-        400
+        filter.category
       );
     } else {
       list = await this.listCollection<ReportRecord>("reports", 200);
@@ -624,19 +655,18 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     lostReportId: string,
     foundReportId: string
   ): Promise<MatchRecord | null> {
-    const matches = await this.queryEqual<MatchRecord>(
+    const matches = await this.queryAllEqual<MatchRecord>(
       "matches",
       "lostReportId",
-      lostReportId,
-      100
+      lostReportId
     );
     return matches.find((m) => m.foundReportId === foundReportId) ?? null;
   }
 
   async listMatchesByReportId(reportId: string): Promise<MatchRecord[]> {
     const [asLost, asFound] = await Promise.all([
-      this.queryEqual<MatchRecord>("matches", "lostReportId", reportId, 100),
-      this.queryEqual<MatchRecord>("matches", "foundReportId", reportId, 100),
+      this.queryAllEqual<MatchRecord>("matches", "lostReportId", reportId),
+      this.queryAllEqual<MatchRecord>("matches", "foundReportId", reportId),
     ]);
     const map = new Map<string, MatchRecord>();
     for (const m of [...asLost, ...asFound]) map.set(m.id, m);
@@ -654,8 +684,8 @@ export class FirestoreStorageAdapter implements StorageAdapter {
 
   async listMatchesForUser(userId: string): Promise<MatchRecord[]> {
     const [asLost, asFound] = await Promise.all([
-      this.queryEqual<MatchRecord>("matches", "lostUserId", userId, 150),
-      this.queryEqual<MatchRecord>("matches", "foundUserId", userId, 150),
+      this.queryAllEqual<MatchRecord>("matches", "lostUserId", userId),
+      this.queryAllEqual<MatchRecord>("matches", "foundUserId", userId),
     ]);
     const map = new Map<string, MatchRecord>();
     for (const m of [...asLost, ...asFound]) map.set(m.id, m);
@@ -696,11 +726,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
         this.getDocWithMeta<ReportRecord>("reports", params.foundReportId, tx),
         this.getDocWithMeta<ReportRecord>("reports", params.lostReportId, tx),
         this.getDocWithMeta<MatchRecord>("matches", params.matchId, tx),
-        this.queryEqual<ClaimRecord>(
+        this.queryAllEqual<ClaimRecord>(
           "claims",
           "foundReportId",
           params.foundReportId,
-          50,
           tx
         ),
       ]);
@@ -863,8 +892,8 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     claimId: string;
     expectedAttemptCount: number;
     evaluation: VerificationEvaluation;
-  }): Promise<ClaimRecord> {
-    return this.runFirestoreTransaction(async (tx) => {
+  }): Promise<AtomicEvaluationResult> {
+    return this.runFirestoreTransaction<AtomicEvaluationResult>(async (tx) => {
       const snap = await this.getDocWithMeta<ClaimRecord>(
         "claims",
         params.claimId,
@@ -874,16 +903,20 @@ export class FirestoreStorageAdapter implements StorageAdapter {
         throw new WorkflowTransactionError("Claim record not found.", 404);
       }
       const claim = snap.data;
-      const now = new Date().toISOString();
-      const nextStatus =
-        claim.status === "verification_pending" || claim.status === "claim_review"
-          ? "claim_review"
-          : claim.status;
+      // Discard stale out-of-order evaluations or evaluations arriving after terminal claim decisions
+      if (
+        claim.attemptCount !== params.expectedAttemptCount ||
+        (claim.status !== "verification_pending" &&
+          claim.status !== "claim_review")
+      ) {
+        return { writes: [], result: { applied: false, claim } };
+      }
 
+      const now = new Date().toISOString();
       const updated: ClaimRecord = {
         ...claim,
         evaluation: params.evaluation,
-        status: nextStatus,
+        status: "claim_review",
         updatedAt: now,
       };
 
@@ -896,52 +929,373 @@ export class FirestoreStorageAdapter implements StorageAdapter {
         },
       ];
 
-      if (nextStatus === "claim_review") {
-        const [matchSnap, lostSnap, foundSnap] = await Promise.all([
-          this.getDocWithMeta<MatchRecord>("matches", claim.matchId, tx),
-          this.getDocWithMeta<ReportRecord>("reports", claim.lostReportId, tx),
-          this.getDocWithMeta<ReportRecord>("reports", claim.foundReportId, tx),
-        ]);
-        if (matchSnap && matchSnap.data.status === "verification_pending") {
+      const [matchSnap, lostSnap, foundSnap] = await Promise.all([
+        this.getDocWithMeta<MatchRecord>("matches", claim.matchId, tx),
+        this.getDocWithMeta<ReportRecord>("reports", claim.lostReportId, tx),
+        this.getDocWithMeta<ReportRecord>("reports", claim.foundReportId, tx),
+      ]);
+      if (matchSnap && matchSnap.data.status === "verification_pending") {
+        writes.push({
+          update: {
+            name: this.docPath("matches", matchSnap.data.id),
+            ...this.encodeDoc({
+              ...matchSnap.data,
+              status: "claim_review",
+              updatedAt: now,
+            }),
+          },
+        });
+      }
+      if (lostSnap && isReportTransitionAllowed(lostSnap.data.status, "claim_review")) {
+        writes.push({
+          update: {
+            name: this.docPath("reports", lostSnap.data.id),
+            ...this.encodeDoc({
+              ...lostSnap.data,
+              status: "claim_review",
+              updatedAt: now,
+            }),
+          },
+        });
+      }
+      if (foundSnap && isReportTransitionAllowed(foundSnap.data.status, "claim_review")) {
+        writes.push({
+          update: {
+            name: this.docPath("reports", foundSnap.data.id),
+            ...this.encodeDoc({
+              ...foundSnap.data,
+              status: "claim_review",
+              updatedAt: now,
+            }),
+          },
+        });
+      }
+
+      return { writes, result: { applied: true, claim: updated } };
+    });
+  }
+
+  async withdrawReportAtomic(params: {
+    reportId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+  }): Promise<AtomicWithdrawReportResult> {
+    return this.runFirestoreTransaction<AtomicWithdrawReportResult>(async (tx) => {
+      const snap = await this.getDocWithMeta<ReportRecord>(
+        "reports",
+        params.reportId,
+        tx
+      );
+      if (!snap) {
+        throw new WorkflowTransactionError("Report not found.", 404);
+      }
+      const existing = snap.data;
+      if (existing.userId !== params.actorId) {
+        throw new WorkflowTransactionError(
+          "Only the report owner can withdraw this report.",
+          403
+        );
+      }
+      if (
+        existing.isDemo &&
+        params.actorDemoWorkspaceId !== undefined &&
+        (existing.demoWorkspaceId || "") !== params.actorDemoWorkspaceId
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents withdrawing this report.",
+          403
+        );
+      }
+      if (existing.status === "approved" || existing.status === "recovered") {
+        throw new WorkflowTransactionError(
+          "Approved or recovered reports cannot be withdrawn; archive instead.",
+          409
+        );
+      }
+
+      const [asLost, asFound] = await Promise.all([
+        this.queryAllEqual<MatchRecord>("matches", "lostReportId", existing.id, tx),
+        this.queryAllEqual<MatchRecord>("matches", "foundReportId", existing.id, tx),
+      ]);
+      const matchMap = new Map<string, MatchRecord>();
+      for (const m of [...asLost, ...asFound]) matchMap.set(m.id, m);
+      const relatedMatches = Array.from(matchMap.values());
+
+      const claimSnaps = await Promise.all(
+        relatedMatches.map((m) =>
+          this.queryEqual<ClaimRecord>("claims", "matchId", m.id, 5, tx)
+        )
+      );
+      const relatedClaims = claimSnaps.flat();
+      if (
+        relatedClaims.some(
+          (c) => c.status === "approved" || c.status === "recovered"
+        )
+      ) {
+        throw new WorkflowTransactionError(
+          "Approved or recovered claims exist on this report; archive instead.",
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const writes: Array<Record<string, unknown>> = [];
+      const cancelledClaimIds: string[] = [];
+
+      for (const c of relatedClaims) {
+        if (c.status === "verification_pending" || c.status === "claim_review") {
           writes.push({
             update: {
-              name: this.docPath("matches", matchSnap.data.id),
+              name: this.docPath("claims", c.id),
               ...this.encodeDoc({
-                ...matchSnap.data,
-                status: "claim_review",
+                ...c,
+                status: "cancelled",
+                decisionNote: "Parent report withdrawn by owner.",
                 updatedAt: now,
               }),
             },
           });
-        }
-        if (lostSnap && isReportTransitionAllowed(lostSnap.data.status, "claim_review")) {
-          writes.push({
-            update: {
-              name: this.docPath("reports", lostSnap.data.id),
-              ...this.encodeDoc({
-                ...lostSnap.data,
-                status: "claim_review",
-                updatedAt: now,
-              }),
-            },
-          });
-        }
-        if (foundSnap && isReportTransitionAllowed(foundSnap.data.status, "claim_review")) {
-          writes.push({
-            update: {
-              name: this.docPath("reports", foundSnap.data.id),
-              ...this.encodeDoc({
-                ...foundSnap.data,
-                status: "claim_review",
-                updatedAt: now,
-              }),
-            },
-          });
+          cancelledClaimIds.push(c.id);
         }
       }
 
-      return { writes, result: updated };
+      const cancelledMatchIds: string[] = [];
+      const counterpartIds = new Set<string>();
+      for (const m of relatedMatches) {
+        if (
+          m.status !== "approved" &&
+          m.status !== "recovered" &&
+          m.status !== "cancelled"
+        ) {
+          writes.push({
+            update: {
+              name: this.docPath("matches", m.id),
+              ...this.encodeDoc({ ...m, status: "cancelled", updatedAt: now }),
+            },
+          });
+          cancelledMatchIds.push(m.id);
+          counterpartIds.add(
+            m.lostReportId === existing.id ? m.foundReportId : m.lostReportId
+          );
+        }
+      }
+
+      for (const otherId of counterpartIds) {
+        const otherSnap = await this.getDocWithMeta<ReportRecord>(
+          "reports",
+          otherId,
+          tx
+        );
+        if (!otherSnap) continue;
+        const other = otherSnap.data;
+        if (
+          !other.isArchived &&
+          other.status !== "approved" &&
+          other.status !== "recovered" &&
+          other.status !== "cancelled"
+        ) {
+          const [oLost, oFound] = await Promise.all([
+            this.queryAllEqual<MatchRecord>("matches", "lostReportId", other.id, tx),
+            this.queryAllEqual<MatchRecord>("matches", "foundReportId", other.id, tx),
+          ]);
+          const oMap = new Map<string, MatchRecord>();
+          for (const om of [...oLost, ...oFound]) oMap.set(om.id, om);
+          const stillHasOpen = Array.from(oMap.values()).some(
+            (om) =>
+              !cancelledMatchIds.includes(om.id) &&
+              om.status !== "cancelled" &&
+              om.status !== "rejected" &&
+              om.status !== "dismissed"
+          );
+          if (!stillHasOpen && other.status !== "reported") {
+            writes.push({
+              update: {
+                name: this.docPath("reports", other.id),
+                ...this.encodeDoc({ ...other, status: "reported", updatedAt: now }),
+              },
+            });
+          }
+        }
+      }
+
+      const withdrawn: ReportRecord = {
+        ...existing,
+        status: "cancelled",
+        updatedAt: now,
+      };
+      writes.push({
+        update: {
+          name: this.docPath("reports", withdrawn.id),
+          ...this.encodeDoc(withdrawn),
+        },
+      });
+
+      return {
+        writes,
+        result: { report: withdrawn, cancelledMatchIds, cancelledClaimIds },
+      };
     });
+  }
+
+  async deleteReportAtomic(params: {
+    reportId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+  }): Promise<AtomicDeleteReportResult> {
+    const result = await this.runFirestoreTransaction<AtomicDeleteReportResult>(
+      async (tx) => {
+        const snap = await this.getDocWithMeta<ReportRecord>(
+          "reports",
+          params.reportId,
+          tx
+        );
+        if (!snap) {
+          throw new WorkflowTransactionError("Report not found.", 404);
+        }
+        const existing = snap.data;
+        if (existing.userId !== params.actorId) {
+          throw new WorkflowTransactionError(
+            "Only the report owner can delete this report.",
+            403
+          );
+        }
+        if (
+          existing.isDemo &&
+          params.actorDemoWorkspaceId !== undefined &&
+          (existing.demoWorkspaceId || "") !== params.actorDemoWorkspaceId
+        ) {
+          throw new WorkflowTransactionError(
+            "Demo workspace isolation prevents deleting this report.",
+            403
+          );
+        }
+        if (existing.status === "approved" || existing.status === "recovered") {
+          throw new WorkflowTransactionError(
+            "Approved or recovered reports cannot be deleted to preserve recovery records; archive instead.",
+            409
+          );
+        }
+
+        const [asLost, asFound, relatedNotifications] = await Promise.all([
+          this.queryAllEqual<MatchRecord>("matches", "lostReportId", existing.id, tx),
+          this.queryAllEqual<MatchRecord>("matches", "foundReportId", existing.id, tx),
+          this.queryAllEqual<NotificationRecord>(
+            "notifications",
+            "relatedReportId",
+            existing.id,
+            tx
+          ),
+        ]);
+        const matchMap = new Map<string, MatchRecord>();
+        for (const m of [...asLost, ...asFound]) matchMap.set(m.id, m);
+        const relatedMatches = Array.from(matchMap.values());
+
+        const claimSnaps = await Promise.all(
+          relatedMatches.map((m) =>
+            this.queryEqual<ClaimRecord>("claims", "matchId", m.id, 5, tx)
+          )
+        );
+        const relatedClaims = claimSnaps.flat();
+        const activeClaim = relatedClaims.find(
+          (c) => c.status !== "rejected" && c.status !== "cancelled"
+        );
+        if (activeClaim) {
+          throw new WorkflowTransactionError(
+            "This report has an active claim. Withdraw or cancel the claim before deleting.",
+            409
+          );
+        }
+
+        const now = new Date().toISOString();
+        const writes: Array<Record<string, unknown>> = [];
+        const deletedMatchIds = new Set(relatedMatches.map((m) => m.id));
+        const counterpartIds = new Set(
+          relatedMatches.map((m) =>
+            m.lostReportId === existing.id ? m.foundReportId : m.lostReportId
+          )
+        );
+
+        for (const otherId of counterpartIds) {
+          const otherSnap = await this.getDocWithMeta<ReportRecord>(
+            "reports",
+            otherId,
+            tx
+          );
+          if (!otherSnap) continue;
+          const other = otherSnap.data;
+          if (!other.isArchived && other.status === "potential_match") {
+            const [oLost, oFound] = await Promise.all([
+              this.queryAllEqual<MatchRecord>("matches", "lostReportId", other.id, tx),
+              this.queryAllEqual<MatchRecord>("matches", "foundReportId", other.id, tx),
+            ]);
+            const oMap = new Map<string, MatchRecord>();
+            for (const om of [...oLost, ...oFound]) oMap.set(om.id, om);
+            const stillOpen = Array.from(oMap.values()).some(
+              (om) =>
+                !deletedMatchIds.has(om.id) &&
+                om.status !== "dismissed" &&
+                om.status !== "rejected" &&
+                om.status !== "cancelled"
+            );
+            if (!stillOpen && isReportTransitionAllowed(other.status, "reported")) {
+              writes.push({
+                update: {
+                  name: this.docPath("reports", other.id),
+                  ...this.encodeDoc({ ...other, status: "reported", updatedAt: now }),
+                },
+              });
+            }
+          }
+        }
+
+        for (const m of relatedMatches) {
+          writes.push({ delete: this.docPath("matches", m.id) });
+        }
+        for (const c of relatedClaims) {
+          writes.push({ delete: this.docPath("claims", c.id) });
+        }
+        for (const n of relatedNotifications) {
+          writes.push({ delete: this.docPath("notifications", n.id) });
+        }
+        if (existing.imageId) {
+          writes.push({ delete: this.docPath("images", existing.imageId) });
+        }
+        writes.push({ delete: this.docPath("reports", existing.id) });
+
+        return {
+          writes,
+          result: {
+            deletedMatches: relatedMatches.length,
+            deletedClaims: relatedClaims.length,
+            deletedImageId: existing.imageId,
+            reportItemName: existing.itemName,
+            isDemo: Boolean(existing.isDemo),
+            demoWorkspaceId: existing.demoWorkspaceId,
+          },
+        };
+      }
+    );
+
+    if (this.gcsBucketName && result.deletedImageId) {
+      try {
+        const token = await this.getAccessToken();
+        const objectName = `images/${result.deletedImageId}`;
+        await fetch(
+          `https://storage.googleapis.com/storage/v1/b/${encodeURIComponent(
+            this.gcsBucketName
+          )}/o/${encodeURIComponent(objectName)}`,
+          {
+            method: "DELETE",
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(10000),
+          }
+        );
+      } catch {
+        // Non-fatal: Firestore references are already atomically removed
+      }
+    }
+
+    return result;
   }
 
   async commitClaimDecisionAtomic(params: {
@@ -1009,18 +1363,16 @@ export class FirestoreStorageAdapter implements StorageAdapter {
           this.getDocWithMeta<MatchRecord>("matches", claim.matchId, tx),
           this.getDocWithMeta<ReportRecord>("reports", claim.lostReportId, tx),
           this.getDocWithMeta<ReportRecord>("reports", claim.foundReportId, tx),
-          this.queryEqual<ClaimRecord>(
+          this.queryAllEqual<ClaimRecord>(
             "claims",
             "foundReportId",
             claim.foundReportId,
-            50,
             tx
           ),
-          this.queryEqual<ClaimRecord>(
+          this.queryAllEqual<ClaimRecord>(
             "claims",
             "lostReportId",
             claim.lostReportId,
-            50,
             tx
           ),
         ]);
@@ -1131,20 +1483,18 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       } else {
         const [lostMatches, foundMatches] = await Promise.all([
           lostReport
-            ? this.queryEqual<MatchRecord>(
+            ? this.queryAllEqual<MatchRecord>(
                 "matches",
                 "lostReportId",
                 lostReport.id,
-                50,
                 tx
               )
             : Promise.resolve([]),
           foundReport
-            ? this.queryEqual<MatchRecord>(
+            ? this.queryAllEqual<MatchRecord>(
                 "matches",
                 "foundReportId",
                 foundReport.id,
-                50,
                 tx
               )
             : Promise.resolve([]),
@@ -1243,7 +1593,7 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async listClaimsByFoundReportId(foundReportId: string): Promise<ClaimRecord[]> {
-    return this.queryEqual<ClaimRecord>("claims", "foundReportId", foundReportId, 100);
+    return this.queryAllEqual<ClaimRecord>("claims", "foundReportId", foundReportId);
   }
 
   async deleteClaim(id: string): Promise<boolean> {
@@ -1252,8 +1602,8 @@ export class FirestoreStorageAdapter implements StorageAdapter {
 
   async listClaimsForUser(userId: string): Promise<ClaimRecord[]> {
     const [asClaimant, asFinder] = await Promise.all([
-      this.queryEqual<ClaimRecord>("claims", "claimantId", userId, 150),
-      this.queryEqual<ClaimRecord>("claims", "finderId", userId, 150),
+      this.queryAllEqual<ClaimRecord>("claims", "claimantId", userId),
+      this.queryAllEqual<ClaimRecord>("claims", "finderId", userId),
     ]);
     const map = new Map<string, ClaimRecord>();
     for (const c of [...asClaimant, ...asFinder]) map.set(c.id, c);
@@ -1270,11 +1620,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async deleteNotificationsByReportId(reportId: string): Promise<number> {
-    const items = await this.queryEqual<NotificationRecord>(
+    const items = await this.queryAllEqual<NotificationRecord>(
       "notifications",
       "relatedReportId",
-      reportId,
-      200
+      reportId
     );
     let count = 0;
     for (const item of items) {
@@ -1286,11 +1635,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   async listNotificationsForUser(
     userId: string
   ): Promise<NotificationRecord[]> {
-    const list = await this.queryEqual<NotificationRecord>(
+    const list = await this.queryAllEqual<NotificationRecord>(
       "notifications",
       "userId",
-      userId,
-      200
+      userId
     );
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
@@ -1300,11 +1648,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     isDemo = false,
     demoWorkspaceId?: string
   ): Promise<number> {
-    const list = await this.queryEqual<NotificationRecord>(
+    const list = await this.queryAllEqual<NotificationRecord>(
       "notifications",
       "userId",
-      userId,
-      200
+      userId
     );
     return list.filter((n) => {
       if (n.read) return false;

@@ -4,7 +4,11 @@ import { optimizeImageForStorage } from "@/lib/ai/image-optimizer";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { sameDemoCohort, sanitizeReportForViewer } from "@/lib/sanitize";
+import {
+  sameDemoCohort,
+  sanitizeMatchForViewer,
+  sanitizeReportForViewer,
+} from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 import type { ImageRecord, ReportRecord } from "@/lib/types";
 import {
@@ -222,13 +226,23 @@ export async function POST(req: Request) {
 
   const workflowResult = await orchestrateNewReport({ report, storage });
 
+  const sanitizedMatches = await Promise.all(
+    workflowResult.matches.map(async (m) => {
+      const [lostRep, foundRep] = await Promise.all([
+        storage.getReportById(m.lostReportId),
+        storage.getReportById(m.foundReportId),
+      ]);
+      return sanitizeMatchForViewer(m, lostRep, foundRep, user.id, false);
+    })
+  );
+
   return NextResponse.json(
     {
       report: sanitizeReportForViewer(workflowResult.report, {
         viewerId: user.id,
       }),
-      matchesFound: workflowResult.matches.length,
-      matches: workflowResult.matches,
+      matchesFound: sanitizedMatches.length,
+      matches: sanitizedMatches,
       events: workflowResult.events,
     },
     { status: 201 }

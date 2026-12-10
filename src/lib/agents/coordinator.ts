@@ -23,7 +23,6 @@ import {
 } from "./ownership-verification";
 import {
   coordinateMatchesCreated,
-  isReportTransitionAllowed,
   sendNotification,
 } from "./recovery-coordinator";
 
@@ -104,6 +103,7 @@ export async function orchestrateNewReport(params: {
 
   const coordEvent = await coordinateMatchesCreated({
     matches: matchRes.createdMatches,
+    reactivatedMatches: matchRes.reactivatedMatches,
     storage,
     workflowId,
   });
@@ -187,6 +187,7 @@ export async function orchestrateRetryAnalysis(params: {
 
   const coordEvent = await coordinateMatchesCreated({
     matches: matchRes.createdMatches,
+    reactivatedMatches: matchRes.reactivatedMatches,
     storage,
     workflowId,
   });
@@ -427,15 +428,39 @@ export async function orchestrateSubmitVerificationAnswers(params: {
     deadlineAt,
   });
 
-  let updatedClaim: ClaimRecord;
+  let finalizeResult;
   try {
-    updatedClaim = await storage.finalizeVerificationEvaluationAtomic({
+    finalizeResult = await storage.finalizeVerificationEvaluationAtomic({
       claimId: reservedClaim.id,
       expectedAttemptCount: attemptNumber,
       evaluation: evalRes.evaluation,
     });
   } catch (err) {
     rethrowWorkflowError(err);
+  }
+
+  const updatedClaim = finalizeResult.claim;
+  if (!finalizeResult.applied) {
+    const skippedEvt: AgentEventRecord = {
+      id: `evt_${crypto.randomUUID()}`,
+      workflowId,
+      isDemo: Boolean(updatedClaim.isDemo),
+      ...(updatedClaim.demoWorkspaceId
+        ? { demoWorkspaceId: updatedClaim.demoWorkspaceId }
+        : {}),
+      participantIds: [updatedClaim.claimantId, updatedClaim.finderId],
+      agentName: "RecoveryCoordinatorAgent",
+      action: "discard_stale_verification_evaluation",
+      status: "skipped",
+      summary: `Discarded stale evaluation for attempt #${attemptNumber} on claim ${updatedClaim.id} because a newer attempt or terminal decision already occurred.`,
+      relatedReportId: foundReport.id,
+      relatedMatchId: updatedClaim.matchId,
+      relatedClaimId: updatedClaim.id,
+      durationMs: Date.now() - opStart,
+      createdAt: new Date().toISOString(),
+    };
+    await storage.recordAgentEvent(skippedEvt);
+    return { claim: updatedClaim, events: [evalRes.event, skippedEvt] };
   }
 
   await sendNotification({
@@ -687,51 +712,16 @@ export async function orchestrateUpdateReport(params: {
   }
 
   if (params.action === "withdraw") {
-    if (existing.status === "approved" || existing.status === "recovered") {
-      throw new WorkflowError(
-        "Approved or recovered reports cannot be withdrawn; you can archive them instead.",
-        409
-      );
+    let withdrawnRes;
+    try {
+      withdrawnRes = await storage.withdrawReportAtomic({
+        reportId: existing.id,
+        actorId: params.actorId,
+        actorDemoWorkspaceId: params.actorDemoWorkspaceId,
+      });
+    } catch (err) {
+      rethrowWorkflowError(err);
     }
-
-    for (const c of relatedClaims) {
-      if (c.status === "verification_pending" || c.status === "claim_review") {
-        await storage.updateClaim(c.id, {
-          status: "cancelled",
-          decisionNote: "Parent report withdrawn by owner.",
-        });
-      }
-    }
-    for (const m of relatedMatches) {
-      if (m.status !== "approved" && m.status !== "recovered") {
-        await storage.updateMatch(m.id, { status: "cancelled" });
-        const otherId =
-          m.lostReportId === existing.id ? m.foundReportId : m.lostReportId;
-        const otherReport = await storage.getReportById(otherId);
-        if (
-          otherReport &&
-          !otherReport.isArchived &&
-          otherReport.status !== "approved" &&
-          otherReport.status !== "recovered" &&
-          otherReport.status !== "cancelled"
-        ) {
-          const otherMatches = await storage.listMatchesByReportId(otherReport.id);
-          const stillHasOpen = otherMatches.some(
-            (om) =>
-              om.id !== m.id &&
-              om.status !== "cancelled" &&
-              om.status !== "rejected" &&
-              om.status !== "dismissed"
-          );
-          if (!stillHasOpen && otherReport.status !== "reported") {
-            await storage.updateReport(otherReport.id, { status: "reported" });
-          }
-        }
-      }
-    }
-    const withdrawn =
-      (await storage.updateReport(existing.id, { status: "cancelled" })) ??
-      existing;
 
     const evt: AgentEventRecord = {
       id: `evt_${crypto.randomUUID()}`,
@@ -740,14 +730,14 @@ export async function orchestrateUpdateReport(params: {
       agentName: "RecoveryCoordinatorAgent",
       action: "report_withdrawn",
       status: "completed",
-      summary: `Safely withdrew report "${existing.itemName}" and cancelled open matches/claims.`,
+      summary: `Atomically withdrew report "${existing.itemName}" (${withdrawnRes.cancelledMatchIds.length} match(es), ${withdrawnRes.cancelledClaimIds.length} claim(s) cancelled).`,
       relatedReportId: existing.id,
       durationMs: Date.now() - opStart,
       createdAt: new Date().toISOString(),
     };
     await storage.recordAgentEvent(evt);
     events.push(evt);
-    return { report: withdrawn, reanalyzed: false, updatedMatches: 0, events };
+    return { report: withdrawnRes.report, reanalyzed: false, updatedMatches: 0, events };
   }
 
   // Edit action — strictly protect terminal approved/recovered/cancelled states
@@ -892,9 +882,13 @@ export async function orchestrateUpdateReport(params: {
     events.push(matchRes.event);
     updatedMatchCount = matchRes.updatedMatches.length;
 
-    if (matchRes.createdMatches.length > 0) {
+    if (
+      matchRes.createdMatches.length > 0 ||
+      matchRes.reactivatedMatches.length > 0
+    ) {
       const coordEvt = await coordinateMatchesCreated({
         matches: matchRes.createdMatches,
+        reactivatedMatches: matchRes.reactivatedMatches,
         storage,
         workflowId,
       });
@@ -919,93 +913,33 @@ export async function orchestrateDeleteReport(params: {
 }): Promise<{ deletedMatches: number; events: AgentEventRecord[] }> {
   const opStart = Date.now();
   const storage = params.storage ?? getStorage();
-  const existing = await storage.getReportById(params.reportId);
 
-  assertActorReportAccess(
-    existing,
-    params.actorId,
-    params.actorDemoWorkspaceId,
-    "delete this report"
-  );
-
-  if (existing.status === "approved" || existing.status === "recovered") {
-    throw new WorkflowError(
-      "Approved or recovered reports cannot be deleted to preserve recovery records; archive instead.",
-      409
-    );
+  let delRes;
+  try {
+    delRes = await storage.deleteReportAtomic({
+      reportId: params.reportId,
+      actorId: params.actorId,
+      actorDemoWorkspaceId: params.actorDemoWorkspaceId,
+    });
+  } catch (err) {
+    rethrowWorkflowError(err);
   }
-
-  const relatedMatches = await storage.listMatchesByReportId(existing.id);
-  for (const m of relatedMatches) {
-    const c = await storage.getClaimByMatchId(m.id);
-    if (
-      c &&
-      c.status !== "rejected" &&
-      c.status !== "cancelled"
-    ) {
-      throw new WorkflowError(
-        "This report has an active claim. Withdraw or cancel the claim before deleting.",
-        409
-      );
-    }
-  }
-
-  // Reconcile counterpart reports before deleting matches
-  for (const m of relatedMatches) {
-    const otherId =
-      m.lostReportId === existing.id ? m.foundReportId : m.lostReportId;
-    const otherReport = await storage.getReportById(otherId);
-    if (
-      otherReport &&
-      !otherReport.isArchived &&
-      otherReport.status === "potential_match"
-    ) {
-      const otherMatches = await storage.listMatchesByReportId(otherReport.id);
-      const stillOpen = otherMatches.some(
-        (om) =>
-          om.id !== m.id &&
-          om.status !== "dismissed" &&
-          om.status !== "rejected" &&
-          om.status !== "cancelled"
-      );
-      if (!stillOpen && isReportTransitionAllowed(otherReport.status, "reported")) {
-        await storage.updateReport(otherReport.id, { status: "reported" });
-      }
-    }
-  }
-
-  if (existing.imageId) {
-    await storage.deleteImage(existing.imageId);
-  }
-  if (typeof storage.deleteClaim === "function") {
-    for (const m of relatedMatches) {
-      const c = await storage.getClaimByMatchId(m.id);
-      if (c && (c.status === "rejected" || c.status === "cancelled")) {
-        await storage.deleteClaim(c.id);
-      }
-    }
-  }
-  const deletedMatches = await storage.deleteMatchesByReportId(existing.id);
-  await storage.deleteNotificationsByReportId(existing.id);
-  await storage.deleteReport(existing.id);
 
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId: `wf_${crypto.randomUUID()}`,
-    isDemo: Boolean(existing.isDemo),
-    ...(existing.demoWorkspaceId
-      ? { demoWorkspaceId: existing.demoWorkspaceId }
-      : {}),
-    participantIds: [existing.userId],
+    isDemo: delRes.isDemo,
+    ...(delRes.demoWorkspaceId ? { demoWorkspaceId: delRes.demoWorkspaceId } : {}),
+    participantIds: [params.actorId],
     agentName: "RecoveryCoordinatorAgent",
     action: "report_deleted",
     status: "completed",
-    summary: `Deleted report "${existing.itemName}" and cleaned up ${deletedMatches} associated match record(s) and notifications while preserving audit history.`,
-    relatedReportId: existing.id,
+    summary: `Atomically deleted report "${delRes.reportItemName}" and cleaned up ${delRes.deletedMatches} match record(s), ${delRes.deletedClaims} claim(s), and notifications while preserving audit history.`,
+    relatedReportId: params.reportId,
     durationMs: Date.now() - opStart,
     createdAt: new Date().toISOString(),
   };
   await storage.recordAgentEvent(event);
 
-  return { deletedMatches, events: [event] };
+  return { deletedMatches: delRes.deletedMatches, events: [event] };
 }

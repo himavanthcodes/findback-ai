@@ -661,7 +661,7 @@ export class GeminiProvider {
         },
       ],
       systemInstruction:
-        "You are the FindBack Match Detective visual comparator. Compare object shape, color, brand markings, and visible wear objectively. Do not reveal sensitive document text.",
+        "You are the FindBack Match Detective visual comparator. Compare object shape, color, brand markings, and visible wear objectively. NEVER quote personal names, ID numbers, addresses, barcodes, serial numbers, or text printed on cards/documents in rationale.",
       schema: {
         type: "object",
         properties: {
@@ -732,32 +732,64 @@ export class GeminiProvider {
       deadlineAt,
     });
 
-    // Guarantee unique question IDs and reject prompts that leak protected private evidence words
+    // Guarantee unique question IDs and reject prompts OR focusArea values that leak private evidence tokens
+    const SAFE_FOCUS_AREAS = [
+      "Distinguishing physical markings",
+      "Accessories or contents",
+      "Surface wear or customization",
+      "Label or interior characteristics",
+      "Personal item context",
+    ] as const;
+
+    const SAFE_TEMPLATES = [
+      "Describe any unique physical markings, stickers, engravings, or surface additions on this item and their exact position.",
+      "What specific accessories, attachments, or enclosed contents belong with this item?",
+      "Describe any noticeable wear, scratches, or custom details present on this item.",
+      "Share any subtle interior labels, tags, or non-public identifying features that distinguish this item.",
+      "Provide any additional non-public context about the item's condition or accompanying pieces.",
+    ] as const;
+
+    const STOP_WORDS = new Set([
+      "the", "and", "for", "with", "that", "this", "from", "inside", "near", "item", "your",
+    ]);
+
     const publicWords = new Set(
       `${foundReport.itemName} ${foundReport.description} ${foundReport.color} ${foundReport.brand}`
         .toLowerCase()
         .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 4)
+        .filter((w) => w.length >= 3)
     );
     const secretWords = new Set(
       foundReport.privateCharacteristics
         .toLowerCase()
         .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 4 && !publicWords.has(w))
+        .filter((w) => w.length >= 3 && !STOP_WORDS.has(w) && !publicWords.has(w))
     );
 
-    const sanitizedQuestions = data.questions.map((q, idx) => {
-      const promptTokens = q.prompt
+    const hasLeakedToken = (text: string): boolean => {
+      const tokens = text
         .toLowerCase()
         .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 4);
-      const leaksSecret = promptTokens.some((tok) => secretWords.has(tok));
+        .filter((w) => w.length >= 3);
+      return tokens.some((tok) => secretWords.has(tok));
+    };
+
+    const sanitizedQuestions = data.questions.map((q, idx) => {
+      const promptLeaks = hasLeakedToken(q.prompt);
+      const focusLeaks = hasLeakedToken(q.focusArea);
+      const safeFocus = focusLeaks
+        ? SAFE_FOCUS_AREAS[idx % SAFE_FOCUS_AREAS.length]
+        : sanitizeUntrustedText(q.focusArea, 60) ||
+          SAFE_FOCUS_AREAS[idx % SAFE_FOCUS_AREAS.length];
+
+      const safePrompt = promptLeaks
+        ? SAFE_TEMPLATES[idx % SAFE_TEMPLATES.length]
+        : sanitizeUntrustedText(q.prompt, 260);
+
       return {
         id: `q_${idx + 1}_${crypto.randomUUID().slice(0, 6)}`,
-        prompt: leaksSecret
-          ? `Describe any unique markings, attachments, or identifying characteristics related to ${q.focusArea.toLowerCase()} on this item.`
-          : q.prompt,
-        focusArea: q.focusArea,
+        prompt: safePrompt,
+        focusArea: safeFocus,
       };
     });
 

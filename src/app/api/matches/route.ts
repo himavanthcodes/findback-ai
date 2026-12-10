@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { sameDemoCohort, sanitizeReportForViewer } from "@/lib/sanitize";
+import {
+  sameDemoCohort,
+  sanitizeMatchForViewer,
+  sanitizeReportForViewer,
+} from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
@@ -39,7 +43,13 @@ export async function GET() {
       );
 
       return {
-        match,
+        match: sanitizeMatchForViewer(
+          match,
+          lostReport,
+          foundReport,
+          user.id,
+          isApprovedClaimant
+        ),
         role: match.lostUserId === user.id ? ("owner" as const) : ("finder" as const),
         lostReport: lostReport
           ? sanitizeReportForViewer(lostReport, {

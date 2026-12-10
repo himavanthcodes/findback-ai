@@ -3,6 +3,7 @@ import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
   sameDemoCohort,
   sanitizeClaimForViewer,
+  sanitizeMatchForViewer,
   sanitizeReportForViewer,
 } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
@@ -42,7 +43,15 @@ export async function GET() {
       return {
         claim: sanitizeClaimForViewer(claim, user.id),
         role: isFinder ? ("finder" as const) : ("claimant" as const),
-        match,
+        match: match
+          ? sanitizeMatchForViewer(
+              match,
+              lostReport,
+              foundReport,
+              user.id,
+              isApprovedClaimant
+            )
+          : null,
         lostReport: lostReport
           ? sanitizeReportForViewer(lostReport, {
               viewerId: user.id,

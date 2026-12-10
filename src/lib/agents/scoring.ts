@@ -237,7 +237,7 @@ export function computeMatchScore(params: {
   if (clampedImage !== null) {
     parts.push(
       `Visual similarity ${(clampedImage * 100).toFixed(0)}%${
-        imageRationale ? ` (${imageRationale})` : ""
+        imageRationale ? ` (${imageRationale})` : " (visual comparison recorded)"
       }`
     );
   } else {

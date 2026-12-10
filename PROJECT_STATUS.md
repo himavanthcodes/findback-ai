@@ -1,9 +1,17 @@
 # FindBack AI — Project Status
 
 **Last Updated:** 2026-12-10  
-**Current Phase:** Master Prompt 4 — Final Quality Audit, WCAG 2.2 AA Contrast Hardening & Release Verification Complete
+**Current Phase:** Master Prompt 5 — Independent Source Audit Corrections Verified & Deployed
 
 ## Completed Milestones
+
+- [x] **Master Prompt 5 P0–P2 — Independent Source Audit Corrections:**
+  - Enforced atomic `expectedAttemptCount` & non-terminal status checks inside `finalizeVerificationEvaluationAtomic` on both `LocalJsonStorageAdapter` and `FirestoreStorageAdapter` so out-of-order concurrent evaluations cannot overwrite newer attempts or closed claims.
+  - Restricted unclassified images (`pending`, `failed`, `degraded`, or non-Gemini `extractedAttributes`) in `isReportEffectivelySensitive` while preserving owner and approved-claimant access.
+  - Hardened verification question sanitization (`src/lib/ai/gemini.ts`) so leaked tokens in either `prompt` or `focusArea` fall back strictly to neutral predefined categories and templates without interpolating AI text.
+  - Added `sanitizeMatchForViewer` (`src/lib/sanitize.ts`) and stripped raw Gemini visual rationale from stored/returned match explanations when restricted/unclassified images are present.
+  - Replaced multi-step withdrawal & deletion loops in `coordinator.ts` with atomic `withdrawReportAtomic` & `deleteReportAtomic` transactions (`LocalJsonStorageAdapter` write-lock & `FirestoreStorageAdapter` REST `:beginTransaction`/`:commit` including inline image cleanup).
+  - Protected active-claim matches (`verification_pending`, `claim_review`) from match-recalculation dismissal, handled `reactivatedMatches` explicitly in `MatchDetectiveAgent` + `RecoveryCoordinatorAgent` with deduplicated notifications, and upgraded Firestore targeted queries to paginated `queryAllEqual` batches.
 
 - [x] **Master Prompt 3 Priority 1 — Security & Privacy:**
   - Implemented centralized `sanitizeClaimForViewer` (`src/lib/sanitize.ts`) and applied across `/api/claims`, `/api/claims/[id]/verify`, `/api/claims/[id]/decision`, and `/api/matches/[id]/claim` (claimants never receive internal `evaluation` summaries, `matchRatio`, or unauthorized `handoverInstructions`).
@@ -47,8 +55,8 @@
 - `pnpm install --frozen-lockfile`: **Passed** (verified locally and in isolated clean checkout).
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors).
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings).
-- `pnpm test` (`vitest run`): **44 passed | 1 skipped (live Firestore test gated by env)** across 8+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 8, `api-routes-privacy.test.ts` 2).
-- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`12.29s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
+- `pnpm test` (`vitest run`): **50 passed | 1 skipped (live Firestore test gated by env)** across 8+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 14, `api-routes-privacy.test.ts` 2).
+- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`12.50s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
 - `pnpm build` & `VERCEL=1 pnpm build`: **Passed** (all routes compiled cleanly).
 - `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`4.9s` using Playwright managed Chromium).
 - `axe-core` WCAG 2.2 AA audit across all 9 pages: **0 violations** (after upgrading primary teal buttons/nav active pills to `#0f766e`).

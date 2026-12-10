@@ -69,8 +69,8 @@ FindBack AI autonomously analyzes images, descriptions, timestamps, and location
 - `pnpm install --frozen-lockfile`: **Passed** (pinned `packageManager: pnpm@12.9.1`, `.github/workflows/ci.yml` CI verified on clean Linux checkout)
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors)
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings)
-- `pnpm test` (`vitest run`): **44/44 passed** across 8 unit/integration files (plus 1 live Firestore test gated by `RUN_LIVE_FIRESTORE_TEST=true`)
-- Live Firestore Smoke Test (`tests/integration/firestore-smoke.test.ts`): **1/1 passed** (`12.29s` atomic transactions + full Lost → Found → Match → Verification → Approval → Recovery + inline compressed image + oversized rejection against `findback-ai-4163a`)
+- `pnpm test` (`vitest run`): **50/50 passed** across 8 unit/integration files (plus 1 live Firestore test gated by `RUN_LIVE_FIRESTORE_TEST=true`)
+- Live Firestore Smoke Test (`tests/integration/firestore-smoke.test.ts`): **1/1 passed** (`12.50s` atomic transactions + paginated queries + full Lost → Found → Match → Verification → Approval → Recovery against `findback-ai-4163a`)
 - `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`4.9s` using Playwright managed Chromium — full recovery workflow + My Reports search/edit/delete + mobile overflow & keyboard skip-link check)
 - `axe-core` WCAG 2.2 AA Audit: **0 violations** across all 9 routes (`/`, `/auth`, `/report/lost`, `/report/found`, `/reports`, `/matches`, `/verify`, `/claims`, `/agents`)
 - `pnpm build` & `VERCEL=1 pnpm build`: **Passed**

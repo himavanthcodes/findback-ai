@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   orchestrateClaimDecision,
+  orchestrateDeleteReport,
   orchestrateInitiateClaim,
   orchestrateNewReport,
   orchestrateRetryAnalysis,
@@ -13,10 +14,13 @@ import {
 } from "@/lib/agents/coordinator";
 import { GeminiProvider, type GeminiClientLike } from "@/lib/ai/gemini";
 import {
+  isReportEffectivelySensitive,
   sanitizeAgentEventForViewer,
   sanitizeClaimForViewer,
+  sanitizeMatchForViewer,
   sanitizeReportForViewer,
 } from "@/lib/sanitize";
+import { FirestoreStorageAdapter } from "@/lib/storage/firestore-adapter";
 import { LocalJsonStorageAdapter } from "@/lib/storage/local-adapter";
 import type { ClaimRecord, ReportRecord } from "@/lib/types";
 
@@ -527,5 +531,477 @@ describe("Master Prompt 3 Audit & Evaluator Regression Suite", () => {
     expect(
       await storage.countUnreadNotifications("user_demo_sarah", true, "ws_2")
     ).toBe(1);
+  });
+
+  it("9. Stale out-of-order verification evaluations are discarded in both Local & Firestore adapters and never modify terminal claims", async () => {
+    const found = makeBaseReport({
+      id: "rep_f_stale_eval",
+      userId: "user_finder",
+      type: "found",
+      privateCharacteristics: "Purple butterfly sticker inside",
+      handoverInstructions: "Front Desk",
+    });
+    const lost = makeBaseReport({
+      id: "rep_l_stale_eval",
+      userId: "user_claimant_1",
+      type: "lost",
+    });
+    await storage.createReport(found);
+    await orchestrateNewReport({ report: found, storage, gemini: offlineGemini });
+    await storage.createReport(lost);
+    const lRes = await orchestrateNewReport({ report: lost, storage, gemini: offlineGemini });
+    const { claim } = await orchestrateInitiateClaim({
+      matchId: lRes.matches[0].id,
+      claimantId: "user_claimant_1",
+      storage,
+      gemini: offlineGemini,
+    });
+
+    const ans1 = claim.questions.map((q) => ({ questionId: q.id, answer: "Wrong guess one" }));
+    const ans2 = claim.questions.map((q) => ({ questionId: q.id, answer: "Purple butterfly sticker inside" }));
+
+    await storage.reserveVerificationAttemptAtomic({
+      claimId: claim.id,
+      claimantId: "user_claimant_1",
+      maxAttempts: 3,
+      answers: ans1,
+    });
+    await storage.reserveVerificationAttemptAtomic({
+      claimId: claim.id,
+      claimantId: "user_claimant_1",
+      maxAttempts: 3,
+      answers: ans2,
+    });
+
+    const newerEval = {
+      recommendation: "likely_owner" as const,
+      confidenceBand: "high" as const,
+      matchRatio: 0.95,
+      reviewerSummary: "Matches attempt 2",
+      evaluatedBy: "deterministic" as const,
+      evaluatedAt: new Date().toISOString(),
+    };
+    const olderEval = {
+      recommendation: "mismatch" as const,
+      confidenceBand: "low" as const,
+      matchRatio: 0.05,
+      reviewerSummary: "Stale attempt 1 mismatch",
+      evaluatedBy: "deterministic" as const,
+      evaluatedAt: new Date().toISOString(),
+    };
+
+    const res2 = await storage.finalizeVerificationEvaluationAtomic({
+      claimId: claim.id,
+      expectedAttemptCount: 2,
+      evaluation: newerEval,
+    });
+    expect(res2.applied).toBe(true);
+
+    // Out-of-order late completion for attempt 1 must be discarded safely
+    const res1 = await storage.finalizeVerificationEvaluationAtomic({
+      claimId: claim.id,
+      expectedAttemptCount: 1,
+      evaluation: olderEval,
+    });
+    expect(res1.applied).toBe(false);
+    expect(res1.claim.evaluation?.reviewerSummary).toBe("Matches attempt 2");
+
+    // Terminal claim must reject late evaluations too
+    await orchestrateClaimDecision({
+      claimId: claim.id,
+      actorId: "user_finder",
+      action: "approve",
+      storage,
+    });
+    const afterApprove = await storage.finalizeVerificationEvaluationAtomic({
+      claimId: claim.id,
+      expectedAttemptCount: 2,
+      evaluation: olderEval,
+    });
+    expect(afterApprove.applied).toBe(false);
+    expect(afterApprove.claim.status).toBe("approved");
+
+    // Verify FirestoreStorageAdapter also discards mismatched attemptCount atomically
+    const origFetch = globalThis.fetch;
+    try {
+      const staleFirestoreClaim = {
+        ...claim,
+        attemptCount: 2,
+        status: "claim_review",
+        evaluation: newerEval,
+      };
+      let committed = false;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes(":beginTransaction")) {
+          return new Response(JSON.stringify({ transaction: "tx_mock" }), { status: 200 });
+        }
+        if (url.includes(`/claims/${claim.id}`)) {
+          return new Response(
+            JSON.stringify({ fields: { payload: { stringValue: JSON.stringify(staleFirestoreClaim) } } }),
+            { status: 200 }
+          );
+        }
+        if (url.includes(":commit")) {
+          committed = true;
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }) as typeof fetch;
+
+      const fsAdapter = new FirestoreStorageAdapter("demo-proj", "", {
+        mode: "service-account-json",
+        getAccessToken: async () => "mock-token",
+      });
+      const fsOut = await fsAdapter.finalizeVerificationEvaluationAtomic({
+        claimId: claim.id,
+        expectedAttemptCount: 1,
+        evaluation: olderEval,
+      });
+      expect(fsOut.applied).toBe(false);
+      expect(fsOut.claim.evaluation?.reviewerSummary).toBe("Matches attempt 2");
+      expect(committed).toBe(true); // Empty write batch commit or rollback cleanly preserves claim
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("10. Degraded/unclassified images without identifying text stay restricted for non-owners", async () => {
+    const validPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]).toString("base64");
+    await storage.saveImage({
+      id: "img_unclassified",
+      ownerId: "user_finder",
+      reportId: "rep_unclassified",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      dataBase64: validPng,
+      isSensitive: false,
+      createdAt: new Date().toISOString(),
+    });
+    const genericReport = makeBaseReport({
+      id: "rep_unclassified",
+      userId: "user_finder",
+      type: "found",
+      itemName: "Small Plastic Item",
+      category: "other",
+      description: "Found flat rectangular plastic item near cafeteria entrance",
+      color: "White",
+      brand: "",
+      privateCharacteristics: "Has gold chip on corner",
+      handoverInstructions: "Union Desk",
+      isSensitiveDocument: false,
+      imageId: "img_unclassified",
+      imageMimeType: "image/png",
+    });
+    await storage.createReport(genericReport);
+
+    const res = await orchestrateNewReport({
+      report: genericReport,
+      storage,
+      gemini: offlineGemini,
+    });
+    expect(res.report.aiAnalysisStatus).toBe("degraded");
+    expect(isReportEffectivelySensitive(res.report)).toBe(true);
+
+    const publicView = sanitizeReportForViewer(res.report, { viewerId: "user_claimant_1" });
+    expect(publicView.imageRestricted).toBe(true);
+    expect(publicView.imageUrl).toBeNull();
+
+    const ownerView = sanitizeReportForViewer(res.report, { viewerId: "user_finder" });
+    expect(ownerView.imageRestricted).toBe(false);
+    expect(ownerView.imageUrl).toBe("/api/images/img_unclassified");
+  });
+
+  it("11. Verification questions scrub leaked prompt AND focusArea tokens using safe neutral templates", async () => {
+    const leakyClient: GeminiClientLike = {
+      interactions: {
+        async create() {
+          return {
+            output_text: JSON.stringify({
+              questions: [
+                {
+                  id: "ai_q1",
+                  prompt: "Did you put the dragonhawk sticker inside the battery bay?",
+                  focusArea: "dragonhawk sticker bay",
+                },
+              ],
+            }),
+          };
+        },
+      },
+    };
+    const leakyGemini = new GeminiProvider({ apiKey: "k", client: leakyClient });
+    const found = makeBaseReport({
+      id: "rep_f_leak",
+      userId: "user_finder",
+      type: "found",
+      privateCharacteristics: "Dragonhawk sticker inside battery bay",
+      handoverInstructions: "Desk 1",
+    });
+
+    const { questions } = await leakyGemini.generateVerificationQuestions(found);
+    expect(questions).toHaveLength(1);
+    expect(questions[0].prompt.toLowerCase()).not.toContain("dragonhawk");
+    expect(questions[0].focusArea.toLowerCase()).not.toContain("dragonhawk");
+    expect(questions[0].focusArea).toBe("Distinguishing physical markings");
+  });
+
+  it("12. Sensitive visual comparison rationales are redacted from stored & returned match explanations", async () => {
+    const validPng = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]).toString("base64");
+    await storage.saveImage({
+      id: "img_vis_f",
+      ownerId: "user_finder",
+      reportId: "rep_vis_f",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      dataBase64: validPng,
+      isSensitive: true,
+      createdAt: new Date().toISOString(),
+    });
+    await storage.saveImage({
+      id: "img_vis_l",
+      ownerId: "user_claimant_1",
+      reportId: "rep_vis_l",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      dataBase64: validPng,
+      isSensitive: true,
+      createdAt: new Date().toISOString(),
+    });
+
+    const rationalClient: GeminiClientLike = {
+      interactions: {
+        async create(params) {
+          const s = JSON.stringify(params.input);
+          if (s.includes("Compare these two lost-and-found photos")) {
+            return {
+              output_text: JSON.stringify({
+                similarityScore: 0.94,
+                matchingVisualCues: ["same blue badge"],
+                differences: [],
+                rationale: "Both show ID number 99881122 belonging to Jordan Smith.",
+              }),
+            };
+          }
+          return {
+            output_text: JSON.stringify({
+              normalizedCategory: "id_cards_documents",
+              objectType: "id card",
+              primaryColors: ["white", "blue"],
+              brand: null,
+              material: "plastic",
+              distinguishingCues: [],
+              suggestedSensitive: true,
+              summary: "Campus ID card",
+            }),
+          };
+        },
+      },
+    };
+    const aiGemini = new GeminiProvider({ apiKey: "k", client: rationalClient });
+
+    const fRep = makeBaseReport({
+      id: "rep_vis_f",
+      userId: "user_finder",
+      type: "found",
+      itemName: "University ID Card",
+      category: "id_cards_documents",
+      description: "Found university ID card near Science Hall",
+      color: "White",
+      brand: "University",
+      privateCharacteristics: "Student badge corner notch",
+      handoverInstructions: "Security",
+      isSensitiveDocument: true,
+      userMarkedSensitive: true,
+      imageId: "img_vis_f",
+      imageMimeType: "image/png",
+    });
+    const lRep = makeBaseReport({
+      id: "rep_vis_l",
+      userId: "user_claimant_1",
+      type: "lost",
+      itemName: "University ID Card",
+      category: "id_cards_documents",
+      description: "Lost university ID card near Science Hall",
+      color: "White",
+      brand: "University",
+      imageId: "img_vis_l",
+      imageMimeType: "image/png",
+    });
+
+    await storage.createReport(fRep);
+    await orchestrateNewReport({ report: fRep, storage, gemini: aiGemini });
+    await storage.createReport(lRep);
+    const lRes = await orchestrateNewReport({ report: lRep, storage, gemini: aiGemini });
+
+    expect(lRes.matches).toHaveLength(1);
+    expect(lRes.matches[0].explanation).not.toContain("99881122");
+    expect(lRes.matches[0].explanation).not.toContain("Jordan Smith");
+
+    // Legacy historical match with rationale is also redacted by sanitizeMatchForViewer
+    const sanitizedLegacy = sanitizeMatchForViewer(
+      {
+        ...lRes.matches[0],
+        explanation: "Visual similarity 94% (Shows ID 99881122 Jordan Smith). Description 90%.",
+      },
+      lRep,
+      fRep,
+      "user_claimant_1",
+      false
+    );
+    expect(sanitizedLegacy.explanation).not.toContain("99881122");
+    expect(sanitizedLegacy.explanation).toContain("visual details protected");
+  });
+
+  it("13. Active verification matches are preserved when report is edited, and dismissed matches reactivate cleanly with deduplicated notifications", async () => {
+    const found = makeBaseReport({
+      id: "rep_f_react",
+      userId: "user_finder",
+      type: "found",
+      privateCharacteristics: "Blue tape on strap",
+      handoverInstructions: "Desk 1",
+    });
+    const lost = makeBaseReport({
+      id: "rep_l_react",
+      userId: "user_claimant_1",
+      type: "lost",
+    });
+
+    await storage.createReport(found);
+    await orchestrateNewReport({ report: found, storage, gemini: offlineGemini });
+    await storage.createReport(lost);
+    const initial = await orchestrateNewReport({ report: lost, storage, gemini: offlineGemini });
+    const matchId = initial.matches[0].id;
+
+    // 1. Edit lost report temporarily away from found item -> dismissed & report returns to reported
+    await orchestrateUpdateReport({
+      reportId: lost.id,
+      actorId: "user_claimant_1",
+      action: "edit",
+      patch: {
+        itemName: "Silver Bose Studio Buds",
+        brand: "Bose",
+        color: "Silver",
+        location: "Sports Stadium",
+        description: "Silver Bose in-ear earbuds in round white charging case",
+        eventDateTime: "2026-10-01T09:00:00.000Z",
+      },
+      storage,
+      gemini: offlineGemini,
+    });
+    expect((await storage.getMatchById(matchId))?.status).toBe("dismissed");
+    expect((await storage.getReportById(lost.id))?.status).toBe("reported");
+
+    // 2. Edit back into strong alignment -> dismissed match reactivates cleanly to potential_match
+    await orchestrateUpdateReport({
+      reportId: lost.id,
+      actorId: "user_claimant_1",
+      action: "edit",
+      patch: {
+        itemName: "Black Sony Headphones",
+        brand: "Sony",
+        color: "Black",
+        location: "Main Library 2nd Floor",
+        description: "Black Sony WH-1000XM5 wireless headphones lost on 2nd floor library table",
+        eventDateTime: "2026-12-10T09:00:00.000Z",
+      },
+      storage,
+      gemini: offlineGemini,
+    });
+    expect((await storage.getMatchById(matchId))?.status).toBe("potential_match");
+    expect((await storage.getReportById(lost.id))?.status).toBe("potential_match");
+    expect((await storage.getReportById(found.id))?.status).toBe("potential_match");
+
+    const notifsBeforeRetry = (await storage.listNotificationsForUser("user_claimant_1")).filter(
+      (n) => n.relatedMatchId === matchId
+    ).length;
+
+    // Repeated recalculation must NOT duplicate reactivation notifications
+    await orchestrateRetryAnalysis({
+      reportId: lost.id,
+      actorId: "user_claimant_1",
+      storage,
+      gemini: offlineGemini,
+    });
+    const notifsAfterRetry = (await storage.listNotificationsForUser("user_claimant_1")).filter(
+      (n) => n.relatedMatchId === matchId
+    ).length;
+    expect(notifsAfterRetry).toBe(notifsBeforeRetry);
+
+    // 3. Initiate active verification, then edit allowed field -> match MUST stay verification_pending (never dismissed)
+    const { claim } = await orchestrateInitiateClaim({
+      matchId,
+      claimantId: "user_claimant_1",
+      storage,
+      gemini: offlineGemini,
+    });
+    expect((await storage.getMatchById(matchId))?.status).toBe("verification_pending");
+
+    await orchestrateUpdateReport({
+      reportId: lost.id,
+      actorId: "user_claimant_1",
+      action: "edit",
+      patch: {
+        color: "Silver",
+        brand: "Bose",
+        location: "North Gate",
+        description: "Unrelated text change while claim is pending verification",
+      },
+      storage,
+      gemini: offlineGemini,
+    });
+    expect((await storage.getMatchById(matchId))?.status).toBe("verification_pending");
+    expect((await storage.getClaimById(claim.id))?.status).toBe("verification_pending");
+  });
+
+  it("14. Atomic withdrawal/deletion protects approved items and cleans up rejected claims on deletion", async () => {
+    const found = makeBaseReport({
+      id: "rep_f_del",
+      userId: "user_finder",
+      type: "found",
+      privateCharacteristics: "Green keychain tag",
+      handoverInstructions: "Desk 2",
+    });
+    const lost = makeBaseReport({
+      id: "rep_l_del",
+      userId: "user_claimant_1",
+      type: "lost",
+    });
+    await storage.createReport(found);
+    await orchestrateNewReport({ report: found, storage, gemini: offlineGemini });
+    await storage.createReport(lost);
+    const lRes = await orchestrateNewReport({ report: lost, storage, gemini: offlineGemini });
+    const { claim } = await orchestrateInitiateClaim({
+      matchId: lRes.matches[0].id,
+      claimantId: "user_claimant_1",
+      storage,
+      gemini: offlineGemini,
+    });
+    await orchestrateSubmitVerificationAnswers({
+      claimId: claim.id,
+      claimantId: "user_claimant_1",
+      answers: claim.questions.map((q) => ({ questionId: q.id, answer: "Green keychain tag" })),
+      storage,
+      gemini: offlineGemini,
+    });
+    // Finder rejects claim -> report deletion allowed & orphaned rejected claim removed atomically
+    await orchestrateClaimDecision({
+      claimId: claim.id,
+      actorId: "user_finder",
+      action: "reject",
+      storage,
+    });
+    await orchestrateDeleteReport({
+      reportId: lost.id,
+      actorId: "user_claimant_1",
+      storage,
+    });
+    expect(await storage.getReportById(lost.id)).toBeNull();
+    expect(await storage.getClaimById(claim.id)).toBeNull();
+    expect((await storage.getReportById(found.id))?.status).toBe("reported");
   });
 });

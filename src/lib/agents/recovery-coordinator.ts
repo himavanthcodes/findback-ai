@@ -51,15 +51,20 @@ export async function sendNotification(params: {
  */
 export async function coordinateMatchesCreated(params: {
   matches: MatchRecord[];
+  reactivatedMatches?: MatchRecord[];
   storage: StorageAdapter;
   workflowId: string;
 }): Promise<AgentEventRecord> {
   const start = Date.now();
-  const { matches, storage, workflowId } = params;
+  const { matches, reactivatedMatches = [], storage, workflowId } = params;
+  const combined: Array<{ match: MatchRecord; isReactivated: boolean }> = [
+    ...matches.map((match) => ({ match, isReactivated: false })),
+    ...reactivatedMatches.map((match) => ({ match, isReactivated: true })),
+  ];
 
   let notificationsSent = 0;
 
-  for (const match of matches) {
+  for (const { match, isReactivated } of combined) {
     const [lostReport, foundReport] = await Promise.all([
       storage.getReportById(match.lostReportId),
       storage.getReportById(match.foundReportId),
@@ -67,26 +72,31 @@ export async function coordinateMatchesCreated(params: {
 
     if (
       lostReport &&
+      !lostReport.isArchived &&
       isReportTransitionAllowed(lostReport.status, "potential_match")
     ) {
       await storage.updateReport(lostReport.id, { status: "potential_match" });
     }
     if (
       foundReport &&
+      !foundReport.isArchived &&
       isReportTransitionAllowed(foundReport.status, "potential_match")
     ) {
       await storage.updateReport(foundReport.id, { status: "potential_match" });
     }
 
     const scorePct = (match.overallScore * 100).toFixed(0);
+    const keyPrefix = isReactivated ? "pm_react" : "pm";
     await sendNotification({
       storage,
       userId: match.lostUserId,
       isDemo: match.isDemo,
       demoWorkspaceId: match.demoWorkspaceId,
-      dedupKey: `pm_${match.id}_${match.lostUserId}`,
+      dedupKey: `${keyPrefix}_${match.id}_${match.lostUserId}`,
       type: "potential_match",
-      title: "Potential Match Identified",
+      title: isReactivated
+        ? "Potential Match Reactivated"
+        : "Potential Match Identified",
       message: `AI detected a ${scorePct}% similarity match for your lost "${
         lostReport?.itemName || "item"
       }". Complete ownership verification to claim.`,
@@ -99,9 +109,11 @@ export async function coordinateMatchesCreated(params: {
       userId: match.foundUserId,
       isDemo: match.isDemo,
       demoWorkspaceId: match.demoWorkspaceId,
-      dedupKey: `pm_${match.id}_${match.foundUserId}`,
+      dedupKey: `${keyPrefix}_${match.id}_${match.foundUserId}`,
       type: "potential_match",
-      title: "Potential Match for Found Item",
+      title: isReactivated
+        ? "Match Reactivated for Found Item"
+        : "Potential Match for Found Item",
       message: `Your found "${
         foundReport?.itemName || "item"
       }" matched a lost report (${scorePct}% similarity).`,
@@ -112,7 +124,8 @@ export async function coordinateMatchesCreated(params: {
     notificationsSent += 2;
   }
 
-  const firstMatch = matches[0];
+  const allMatches = combined.map((c) => c.match);
+  const firstMatch = allMatches[0];
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
@@ -123,19 +136,20 @@ export async function coordinateMatchesCreated(params: {
             ? { demoWorkspaceId: firstMatch.demoWorkspaceId }
             : {}),
           participantIds: Array.from(
-            new Set(matches.flatMap((m) => [m.lostUserId, m.foundUserId]))
+            new Set(allMatches.flatMap((m) => [m.lostUserId, m.foundUserId]))
           ),
         }
       : {}),
     agentName: "RecoveryCoordinatorAgent",
     action: "coordinate_potential_matches",
-    status: matches.length > 0 ? "completed" : "skipped",
+    status: allMatches.length > 0 ? "completed" : "skipped",
     summary:
-      matches.length > 0
-        ? `Updated ${matches.length} match pair(s) to "Potential Match" and dispatched ${notificationsSent} notification(s).`
+      allMatches.length > 0
+        ? `Updated ${allMatches.length} match pair(s) (${reactivatedMatches.length} reactivated) to "Potential Match" and dispatched ${notificationsSent} notification(s).`
         : "No new matches met threshold; reports remain in Reported state.",
     details: {
-      matchesProcessed: matches.length,
+      matchesProcessed: allMatches.length,
+      reactivatedMatches: reactivatedMatches.length,
       notificationsSent,
     },
     durationMs: Date.now() - start,

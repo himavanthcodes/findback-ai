@@ -29,6 +29,26 @@ export interface AtomicClaimReservationResult {
   attemptNumber: number;
 }
 
+export interface AtomicEvaluationResult {
+  applied: boolean;
+  claim: ClaimRecord;
+}
+
+export interface AtomicWithdrawReportResult {
+  report: ReportRecord;
+  cancelledMatchIds: string[];
+  cancelledClaimIds: string[];
+}
+
+export interface AtomicDeleteReportResult {
+  deletedMatches: number;
+  deletedClaims: number;
+  deletedImageId: string | null;
+  reportItemName: string;
+  isDemo: boolean;
+  demoWorkspaceId?: string;
+}
+
 export interface AtomicClaimDecisionResult {
   claim: ClaimRecord;
   match: MatchRecord | null;
@@ -110,7 +130,17 @@ export interface StorageAdapter {
     claimId: string;
     expectedAttemptCount: number;
     evaluation: VerificationEvaluation;
-  }): Promise<ClaimRecord>;
+  }): Promise<AtomicEvaluationResult>;
+  withdrawReportAtomic(params: {
+    reportId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+  }): Promise<AtomicWithdrawReportResult>;
+  deleteReportAtomic(params: {
+    reportId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+  }): Promise<AtomicDeleteReportResult>;
   commitClaimDecisionAtomic(params: {
     claimId: string;
     actorId: string;

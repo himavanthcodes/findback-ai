@@ -1,7 +1,7 @@
 import { areCategoriesCompatible } from "../ai/deterministic";
 import type { GeminiProvider } from "../ai/gemini";
 import { getAppConfig, MAX_AI_VISUAL_COMPARISONS_PER_RUN } from "../config";
-import { sameDemoCohort } from "../sanitize";
+import { isReportEffectivelySensitive, sameDemoCohort } from "../sanitize";
 import type { StorageAdapter } from "../storage/types";
 import type {
   AgentEventRecord,
@@ -14,12 +14,20 @@ import { computeMatchScore } from "./scoring";
 export interface MatchDetectiveOutput {
   createdMatches: MatchRecord[];
   updatedMatches: MatchRecord[];
+  reactivatedMatches: MatchRecord[];
   dismissedMatches: MatchRecord[];
   evaluatedCandidates: number;
   event: AgentEventRecord;
 }
 
-const IMMUTABLE_MATCH_STATUSES = new Set(["approved", "recovered"]);
+const PROTECTED_MATCH_STATUSES = new Set([
+  "verification_pending",
+  "claim_review",
+  "approved",
+  "recovered",
+  "rejected",
+  "cancelled",
+]);
 const INELIGIBLE_REPORT_STATUSES = new Set([
   "approved",
   "recovered",
@@ -80,6 +88,7 @@ export async function runMatchDetectiveAgent(params: {
     return {
       createdMatches: [],
       updatedMatches: [],
+      reactivatedMatches: [],
       dismissedMatches: [],
       evaluatedCandidates: 0,
       event,
@@ -137,6 +146,7 @@ export async function runMatchDetectiveAgent(params: {
 
   const createdMatches: MatchRecord[] = [];
   const updatedMatches: MatchRecord[] = [];
+  const reactivatedMatches: MatchRecord[] = [];
   const dismissedMatches: MatchRecord[] = [];
   const processedMatchIds = new Set<string>();
   let aiVisualComparisons = 0;
@@ -150,8 +160,16 @@ export async function runMatchDetectiveAgent(params: {
       processedMatchIds.add(existing.id);
     }
 
-    if (existing && IMMUTABLE_MATCH_STATUSES.has(existing.status)) {
+    if (existing && PROTECTED_MATCH_STATUSES.has(existing.status)) {
       continue;
+    }
+
+    if (existing) {
+      const existingClaim = await storage.getClaimByMatchId(existing.id);
+      if (existingClaim) {
+        // Never dismiss or reactivate a match linked to an active or historical claim
+        continue;
+      }
     }
 
     const shouldRecalculate =
@@ -228,15 +246,21 @@ export async function runMatchDetectiveAgent(params: {
       }
     }
 
+    const hasSensitiveVisual =
+      isReportEffectivelySensitive(lostReport) ||
+      isReportEffectivelySensitive(foundReport);
+
     const finalScore = computeMatchScore({
       lostReport,
       foundReport,
       imageSimilarity,
-      imageRationale,
+      imageRationale: hasSensitiveVisual ? undefined : imageRationale,
     });
 
     if (existing) {
       const belowThreshold = finalScore.overallScore < cfg.matchThreshold;
+      const wasDismissed = existing.status === "dismissed";
+      const reactivated = wasDismissed && !belowThreshold;
       const updated = await storage.updateMatch(existing.id, {
         overallScore: finalScore.overallScore,
         factorScores: finalScore.factorScores,
@@ -246,11 +270,14 @@ export async function runMatchDetectiveAgent(params: {
           : finalScore.explanation,
         aiVisualComparisonUsed,
         imageComparisonStatus,
-        imageComparisonNote,
+        imageComparisonNote:
+          hasSensitiveVisual && imageComparisonStatus === "completed"
+            ? "Visual comparison completed (protected item details hidden)."
+            : imageComparisonNote,
         disclaimer: finalScore.disclaimer,
         ...(belowThreshold
           ? { status: "dismissed" }
-          : existing.status === "dismissed"
+          : wasDismissed
             ? { status: "potential_match" }
             : {}),
       });
@@ -258,6 +285,8 @@ export async function runMatchDetectiveAgent(params: {
         updatedMatches.push(updated);
         if (updated.status === "dismissed") {
           dismissedMatches.push(updated);
+        } else if (reactivated) {
+          reactivatedMatches.push(updated);
         }
       }
       continue;
@@ -299,11 +328,14 @@ export async function runMatchDetectiveAgent(params: {
     for (const existing of existingMatches) {
       if (
         processedMatchIds.has(existing.id) ||
-        IMMUTABLE_MATCH_STATUSES.has(existing.status) ||
-        existing.status === "dismissed" ||
-        existing.status === "rejected" ||
-        existing.status === "cancelled"
+        PROTECTED_MATCH_STATUSES.has(existing.status) ||
+        existing.status === "dismissed"
       ) {
+        continue;
+      }
+
+      const existingClaim = await storage.getClaimByMatchId(existing.id);
+      if (existingClaim) {
         continue;
       }
 
@@ -371,6 +403,7 @@ export async function runMatchDetectiveAgent(params: {
   return {
     createdMatches,
     updatedMatches,
+    reactivatedMatches,
     dismissedMatches,
     evaluatedCandidates: rankedCandidates.length,
     event,
