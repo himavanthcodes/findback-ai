@@ -243,7 +243,7 @@ export function ReportForm({ mode }: ReportFormProps) {
               {result.matchesFound > 0 && (
                 <Link
                   href="/matches"
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0d9488] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0f766e]"
+                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0f766e] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#115e59]"
                 >
                   <Sparkles className="h-4 w-4" aria-hidden="true" />
                   Inspect AI Matches

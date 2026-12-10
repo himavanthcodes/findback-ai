@@ -777,10 +777,11 @@ export async function orchestrateUpdateReport(params: {
     if (
       (patch.category !== undefined && patch.category !== existing.category) ||
       (patch.itemName !== undefined && patch.itemName !== existing.itemName) ||
+      (patch.isSensitiveDocument === false && existing.isSensitiveDocument) ||
       (params.imageAction && params.imageAction !== "keep")
     ) {
       throw new WorkflowError(
-        "Core identifying fields or photos cannot be changed while an active claim is under verification/review.",
+        "Core identifying fields, sensitivity locks, or photos cannot be changed while an active claim is under verification/review.",
         409
       );
     }
@@ -975,6 +976,14 @@ export async function orchestrateDeleteReport(params: {
 
   if (existing.imageId) {
     await storage.deleteImage(existing.imageId);
+  }
+  if (typeof storage.deleteClaim === "function") {
+    for (const m of relatedMatches) {
+      const c = await storage.getClaimByMatchId(m.id);
+      if (c && (c.status === "rejected" || c.status === "cancelled")) {
+        await storage.deleteClaim(c.id);
+      }
+    }
   }
   const deletedMatches = await storage.deleteMatchesByReportId(existing.id);
   await storage.deleteNotificationsByReportId(existing.id);

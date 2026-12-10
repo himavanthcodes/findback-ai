@@ -385,7 +385,7 @@ export default function MyReportsPage() {
           </Link>
           <Link
             href="/report/found"
-            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#0d9488] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0f766e]"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#115e59]"
           >
             <PlusCircle className="h-4 w-4" aria-hidden="true" />
             Report Found

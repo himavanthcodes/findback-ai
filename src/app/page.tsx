@@ -138,7 +138,7 @@ export default function HomePage() {
               </Link>
               <Link
                 href="/report/found"
-                className="inline-flex min-h-[50px] items-center gap-2.5 rounded-xl bg-[#0d9488] px-6 py-3 text-base font-bold text-white shadow-sm transition-colors hover:bg-[#0f766e]"
+                className="inline-flex min-h-[50px] items-center gap-2.5 rounded-xl bg-[#0f766e] px-6 py-3 text-base font-bold text-white shadow-sm transition-colors hover:bg-[#115e59]"
               >
                 <PlusCircle className="h-5 w-5" aria-hidden="true" />
                 I Found Something

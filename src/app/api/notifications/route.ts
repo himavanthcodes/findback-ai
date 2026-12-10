@@ -60,12 +60,21 @@ export async function PATCH(req: Request) {
   }
 
   if (parsed.data.markAll) {
-    const marked = await storage.markAllNotificationsRead(user.id);
+    const marked = await storage.markAllNotificationsRead(
+      user.id,
+      Boolean(user.isDemo),
+      user.demoWorkspaceId
+    );
     return NextResponse.json({ ok: true, markedCount: marked });
   }
 
   if (parsed.data.id) {
-    const updated = await storage.markNotificationRead(parsed.data.id, user.id);
+    const updated = await storage.markNotificationRead(
+      parsed.data.id,
+      user.id,
+      Boolean(user.isDemo),
+      user.demoWorkspaceId
+    );
     if (!updated) {
       return NextResponse.json(
         { error: "Notification not found." },

@@ -746,6 +746,14 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     return db.claims.filter((c) => c.foundReportId === foundReportId);
   }
 
+  async deleteClaim(id: string): Promise<boolean> {
+    return this.withWriteLock((db) => {
+      const before = db.claims.length;
+      db.claims = db.claims.filter((c) => c.id !== id);
+      return db.claims.length < before;
+    });
+  }
+
   async listClaimsForUser(userId: string): Promise<ClaimRecord[]> {
     const db = this.readDb();
     return db.claims
@@ -798,23 +806,42 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
 
   async markNotificationRead(
     id: string,
-    userId: string
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
   ): Promise<NotificationRecord | null> {
     return this.withWriteLock((db) => {
-      const idx = db.notifications.findIndex(
-        (n) => n.id === id && n.userId === userId
-      );
+      const idx = db.notifications.findIndex((n) => {
+        if (n.id !== id || n.userId !== userId) return false;
+        if (isDemo === true) {
+          return (n.demoWorkspaceId || "") === (demoWorkspaceId || "");
+        }
+        if (isDemo === false) {
+          return !n.isDemo;
+        }
+        return true;
+      });
       if (idx === -1) return null;
       db.notifications[idx] = { ...db.notifications[idx], read: true };
       return db.notifications[idx];
     });
   }
 
-  async markAllNotificationsRead(userId: string): Promise<number> {
+  async markAllNotificationsRead(
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
+  ): Promise<number> {
     return this.withWriteLock((db) => {
       let count = 0;
       db.notifications = db.notifications.map((n) => {
-        if (n.userId === userId && !n.read) {
+        const matchesCohort =
+          isDemo === true
+            ? (n.demoWorkspaceId || "") === (demoWorkspaceId || "")
+            : isDemo === false
+              ? !n.isDemo
+              : true;
+        if (n.userId === userId && !n.read && matchesCohort) {
           count += 1;
           return { ...n, read: true };
         }

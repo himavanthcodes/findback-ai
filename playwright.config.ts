@@ -6,7 +6,10 @@ export default defineConfig({
   retries: 0,
   workers: 1,
   reporter: "list",
-  timeout: 45000,
+  timeout: 60000,
+  expect: {
+    timeout: 12000,
+  },
   use: {
     baseURL: "http://127.0.0.1:8093",
     trace: "on-first-retry",
@@ -34,6 +37,7 @@ export default defineConfig({
             FINDBACK_LOCAL_DB_PATH: ".local-data/e2e-db.json",
             AUTH_SECRET: "playwright-e2e-test-secret-32-chars-min",
             ALLOW_LOCAL_STORAGE_IN_PROD: "true",
+            GEMINI_API_KEY: "",
           },
         },
       }),

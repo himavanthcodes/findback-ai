@@ -126,6 +126,7 @@ export interface StorageAdapter {
   getClaimByMatchId(matchId: string): Promise<ClaimRecord | null>;
   listClaimsByFoundReportId(foundReportId: string): Promise<ClaimRecord[]>;
   listClaimsForUser(userId: string): Promise<ClaimRecord[]>;
+  deleteClaim?(id: string): Promise<boolean>;
 
   // Notifications
   createNotification(
@@ -140,9 +141,15 @@ export interface StorageAdapter {
   ): Promise<number>;
   markNotificationRead(
     id: string,
-    userId: string
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
   ): Promise<NotificationRecord | null>;
-  markAllNotificationsRead(userId: string): Promise<number>;
+  markAllNotificationsRead(
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
+  ): Promise<number>;
 
   // Agent Activity Events
   recordAgentEvent(event: AgentEventRecord): Promise<AgentEventRecord>;

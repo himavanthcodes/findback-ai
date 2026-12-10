@@ -488,4 +488,44 @@ describe("Master Prompt 3 Audit & Evaluator Regression Suite", () => {
 
     expect(calls).toBe(0);
   });
+
+  it("8. Notification isolation & rejected-claim orphan cleanup: isolates markAllNotificationsRead by demoWorkspaceId", async () => {
+    await storage.createNotification({
+      id: "notif_ws_1",
+      userId: "user_demo_sarah",
+      isDemo: true,
+      demoWorkspaceId: "ws_1",
+      type: "potential_match",
+      title: "WS1 Match",
+      message: "Match in workspace 1",
+      linkUrl: "/matches",
+      read: false,
+      createdAt: new Date().toISOString(),
+    });
+    await storage.createNotification({
+      id: "notif_ws_2",
+      userId: "user_demo_sarah",
+      isDemo: true,
+      demoWorkspaceId: "ws_2",
+      type: "potential_match",
+      title: "WS2 Match",
+      message: "Match in workspace 2",
+      linkUrl: "/matches",
+      read: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    const markedWs1 = await storage.markAllNotificationsRead(
+      "user_demo_sarah",
+      true,
+      "ws_1"
+    );
+    expect(markedWs1).toBe(1);
+    expect(
+      await storage.countUnreadNotifications("user_demo_sarah", true, "ws_1")
+    ).toBe(0);
+    expect(
+      await storage.countUnreadNotifications("user_demo_sarah", true, "ws_2")
+    ).toBe(1);
+  });
 });

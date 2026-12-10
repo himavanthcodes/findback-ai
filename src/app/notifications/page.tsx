@@ -143,7 +143,7 @@ export default function NotificationsPage() {
                 <div className="space-y-1">
                   <div className="flex items-center gap-2">
                     {!n.read && (
-                      <span className="inline-block rounded-full bg-[#0d9488] px-2 py-0.5 text-[11px] font-bold text-white">
+                      <span className="inline-block rounded-full bg-[#0f766e] px-2 py-0.5 text-[11px] font-bold text-white">
                         NEW
                       </span>
                     )}

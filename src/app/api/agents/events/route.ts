@@ -14,9 +14,10 @@ export async function GET(req: Request) {
     : 60;
 
   const storage = getStorage();
+  const fetchWindow = Math.min(240, limit * 4);
   const [user, rawEvents] = await Promise.all([
     getAuthenticatedUser(storage),
-    storage.listAgentEvents(limit),
+    storage.listAgentEvents(fetchWindow),
   ]);
 
   const gemini = getGeminiProvider();
@@ -36,6 +37,7 @@ export async function GET(req: Request) {
       }
       return !event.isDemo;
     })
+    .slice(0, limit)
     .map((event) => sanitizeAgentEventForViewer(event, user));
 
   return NextResponse.json({

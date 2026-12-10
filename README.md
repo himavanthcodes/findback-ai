@@ -66,12 +66,13 @@ FindBack AI autonomously analyzes images, descriptions, timestamps, and location
 
 ## Automated Test Results & Performance
 
-- `pnpm install --frozen-lockfile`: **Passed** (pinned `packageManager: pnpm@12.9.1`, `.github/workflows/ci.yml` CI verified for clean Linux checkouts)
+- `pnpm install --frozen-lockfile`: **Passed** (pinned `packageManager: pnpm@12.9.1`, `.github/workflows/ci.yml` CI verified on clean Linux checkout)
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors)
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings)
-- `pnpm test` (`vitest run`): **43/43 passed** across 8 unit/integration files (plus 1 live Firestore test gated by `RUN_LIVE_FIRESTORE_TEST=true`)
+- `pnpm test` (`vitest run`): **44/44 passed** across 8 unit/integration files (plus 1 live Firestore test gated by `RUN_LIVE_FIRESTORE_TEST=true`)
 - Live Firestore Smoke Test (`tests/integration/firestore-smoke.test.ts`): **1/1 passed** (`12.29s` atomic transactions + full Lost → Found → Match → Verification → Approval → Recovery + inline compressed image + oversized rejection against `findback-ai-4163a`)
-- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`15.1s` using Playwright managed Chromium — full recovery workflow + My Reports search/edit/delete + mobile overflow & keyboard skip-link check)
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`4.9s` using Playwright managed Chromium — full recovery workflow + My Reports search/edit/delete + mobile overflow & keyboard skip-link check)
+- `axe-core` WCAG 2.2 AA Audit: **0 violations** across all 9 routes (`/`, `/auth`, `/report/lost`, `/report/found`, `/reports`, `/matches`, `/verify`, `/claims`, `/agents`)
 - `pnpm build` & `VERCEL=1 pnpm build`: **Passed**
 - **Gemini Multimodal Latency:** Optimized from **74–93s** down to **~5.5s** total round-trip, strictly bounded within shared serverless deadlines (`20s` pipeline deadline inside `maxDuration=30`).
 

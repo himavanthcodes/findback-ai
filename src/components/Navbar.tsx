@@ -44,7 +44,7 @@ export function Navbar() {
           href="/"
           className="flex shrink-0 items-center gap-2.5 rounded-xl px-2 py-1 text-lg font-bold tracking-tight text-white hover:bg-white/10"
         >
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0d9488] text-white shadow-inner">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0f766e] text-white shadow-inner">
             <SearchCheck className="h-5 w-5" aria-hidden="true" />
           </span>
           <span className="flex flex-col leading-none">
@@ -68,7 +68,7 @@ export function Navbar() {
                 aria-current={active ? "page" : undefined}
                 className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
                   active
-                    ? "bg-[#0d9488] text-white shadow-sm"
+                    ? "bg-[#0f766e] text-white shadow-sm"
                     : "text-slate-100 hover:bg-white/10"
                 }`}
               >
@@ -88,7 +88,7 @@ export function Navbar() {
             }`}
             className={`relative inline-flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl px-2.5 py-2 text-sm font-medium transition-colors ${
               pathname === "/notifications"
-                ? "bg-[#0d9488] text-white"
+                ? "bg-[#0f766e] text-white"
                 : "text-slate-100 hover:bg-white/10"
             }`}
           >
@@ -122,7 +122,7 @@ export function Navbar() {
           ) : (
             <Link
               href="/auth"
-              className="hidden min-h-[40px] items-center gap-1.5 rounded-xl bg-[#0d9488] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#0f766e] sm:inline-flex"
+              className="hidden min-h-[40px] items-center gap-1.5 rounded-xl bg-[#0f766e] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#115e59] sm:inline-flex"
             >
               <LogIn className="h-4 w-4" aria-hidden="true" />
               Sign in
@@ -164,7 +164,7 @@ export function Navbar() {
                     aria-current={active ? "page" : undefined}
                     className={`flex min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium ${
                       active
-                        ? "bg-[#0d9488] text-white"
+                        ? "bg-[#0f766e] text-white"
                         : "text-slate-100 hover:bg-white/10"
                     }`}
                   >
@@ -196,7 +196,7 @@ export function Navbar() {
                 <Link
                   href="/auth"
                   onClick={() => setMobileOpen(false)}
-                  className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0d9488] px-3 py-2 text-sm font-semibold text-white"
+                  className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0f766e] px-3 py-2 text-sm font-semibold text-white"
                 >
                   <LogIn className="h-4 w-4" aria-hidden="true" />
                   Sign in / Demo Accounts

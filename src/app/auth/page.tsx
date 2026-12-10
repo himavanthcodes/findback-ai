@@ -217,7 +217,7 @@ export default function AuthPage() {
                 const ok = await loginDemo(acc.email);
                 if (ok) router.push("/reports");
               }}
-              className="inline-flex min-h-[44px] items-center rounded-xl bg-[#0d9488] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0f766e]"
+              className="inline-flex min-h-[44px] items-center rounded-xl bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#115e59]"
             >
               Demo Sign-In: {acc.name}
             </button>

@@ -1246,6 +1246,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     return this.queryEqual<ClaimRecord>("claims", "foundReportId", foundReportId, 100);
   }
 
+  async deleteClaim(id: string): Promise<boolean> {
+    return this.deleteDoc("claims", id);
+  }
+
   async listClaimsForUser(userId: string): Promise<ClaimRecord[]> {
     const [asClaimant, asFinder] = await Promise.all([
       this.queryEqual<ClaimRecord>("claims", "claimantId", userId, 150),
@@ -1313,22 +1317,43 @@ export class FirestoreStorageAdapter implements StorageAdapter {
 
   async markNotificationRead(
     id: string,
-    userId: string
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
   ): Promise<NotificationRecord | null> {
     const existing = await this.getDocWithMeta<NotificationRecord>(
       "notifications",
       id
     );
     if (!existing || existing.data.userId !== userId) return null;
+    if (
+      isDemo === true &&
+      (existing.data.demoWorkspaceId || "") !== (demoWorkspaceId || "")
+    ) {
+      return null;
+    }
+    if (isDemo === false && existing.data.isDemo) {
+      return null;
+    }
     const updated = { ...existing.data, read: true };
     return this.putDoc("notifications", updated, existing.updateTime);
   }
 
-  async markAllNotificationsRead(userId: string): Promise<number> {
+  async markAllNotificationsRead(
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
+  ): Promise<number> {
     const mine = await this.listNotificationsForUser(userId);
     let count = 0;
     for (const item of mine) {
-      if (!item.read) {
+      const matchesCohort =
+        isDemo === true
+          ? (item.demoWorkspaceId || "") === (demoWorkspaceId || "")
+          : isDemo === false
+            ? !item.isDemo
+            : true;
+      if (!item.read && matchesCohort) {
         await this.putDoc("notifications", { ...item, read: true });
         count += 1;
       }

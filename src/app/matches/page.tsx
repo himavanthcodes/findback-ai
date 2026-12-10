@@ -289,7 +289,7 @@ export default function MatchesPage() {
                       type="button"
                       disabled={claimingMatchId === match.id}
                       onClick={() => void handleStartVerification(match.id)}
-                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0d9488] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0f766e] disabled:opacity-50"
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0f766e] px-4 py-2 text-sm font-semibold text-white hover:bg-[#115e59] disabled:opacity-50"
                     >
                       <ShieldCheck className="h-4 w-4" aria-hidden="true" />
                       {claimingMatchId === match.id

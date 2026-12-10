@@ -248,7 +248,7 @@ export default function VerifyMatchPage() {
             <button
               type="submit"
               disabled={submitting || claim.attemptCount >= claim.maxAttempts}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0d9488] px-5 py-2 text-sm font-semibold text-white hover:bg-[#0f766e] disabled:opacity-50"
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0f766e] px-5 py-2 text-sm font-semibold text-white hover:bg-[#115e59] disabled:opacity-50"
             >
               {submitting ? "Evaluating..." : "Submit Verification"}
             </button>
