@@ -53,6 +53,26 @@ export function checkRateLimit(
   };
 }
 
+import type { StorageAdapter } from "../storage/types";
+
 export function resetRateLimitsForTests() {
   buckets.clear();
+}
+
+export async function checkServerlessRateLimit(
+  storage: StorageAdapter,
+  key: string,
+  maxRequests: number,
+  windowMs: number
+): Promise<RateLimitResult> {
+  const mem = checkRateLimit(key, maxRequests, windowMs);
+  if (!mem.allowed) return mem;
+  if (typeof storage.consumeRateLimit === "function") {
+    try {
+      return await storage.consumeRateLimit(key, maxRequests, windowMs);
+    } catch {
+      return mem;
+    }
+  }
+  return mem;
 }

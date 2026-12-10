@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { sameDemoCohort } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
@@ -16,7 +17,13 @@ export async function GET() {
     );
   }
 
-  const notifications = await storage.listNotificationsForUser(user.id);
+  const allNotifications = await storage.listNotificationsForUser(user.id);
+  const notifications = allNotifications.filter((n) =>
+    sameDemoCohort(
+      { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+      { isDemo: n.isDemo ?? user.isDemo, demoWorkspaceId: n.demoWorkspaceId }
+    )
+  );
   const unreadCount = notifications.filter((n) => !n.read).length;
 
   return NextResponse.json({ notifications, unreadCount });

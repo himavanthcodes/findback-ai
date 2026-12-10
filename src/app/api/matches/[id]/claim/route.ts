@@ -5,6 +5,7 @@ import {
 } from "@/lib/agents/coordinator";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { sanitizeClaimForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 
 export const maxDuration = 30;
@@ -30,9 +31,13 @@ export async function POST(
     const { claim } = await orchestrateInitiateClaim({
       matchId: id,
       claimantId: user.id,
+      claimantDemoWorkspaceId: user.demoWorkspaceId,
       storage,
     });
-    return NextResponse.json({ claim }, { status: 201 });
+    return NextResponse.json(
+      { claim: sanitizeClaimForViewer(claim, user.id) },
+      { status: 201 }
+    );
   } catch (err) {
     if (err instanceof WorkflowError) {
       return NextResponse.json(

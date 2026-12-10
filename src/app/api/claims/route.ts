@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { sanitizeReportForViewer } from "@/lib/sanitize";
+import {
+  sameDemoCohort,
+  sanitizeClaimForViewer,
+  sanitizeReportForViewer,
+} from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +19,13 @@ export async function GET() {
     );
   }
 
-  const claims = await storage.listClaimsForUser(user.id);
+  const rawClaims = await storage.listClaimsForUser(user.id);
+  const claims = rawClaims.filter((c) =>
+    sameDemoCohort(
+      { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+      { isDemo: c.isDemo, demoWorkspaceId: c.demoWorkspaceId }
+    )
+  );
   const enriched = await Promise.all(
     claims.map(async (claim) => {
       const [lostReport, foundReport, match] = await Promise.all([
@@ -30,34 +40,21 @@ export async function GET() {
         (claim.status === "approved" || claim.status === "recovered");
 
       return {
-        claim: {
-          ...claim,
-          // Only reveal detailed AI evaluation summary to the finder reviewing the claim
-          evaluation: isFinder
-            ? claim.evaluation
-            : claim.evaluation
-              ? {
-                  recommendation: claim.evaluation.recommendation,
-                  confidenceBand: claim.evaluation.confidenceBand,
-                  evaluatedBy: claim.evaluation.evaluatedBy,
-                  evaluatedAt: claim.evaluation.evaluatedAt,
-                }
-              : null,
-          handoverInstructions:
-            isFinder || isApprovedClaimant ? claim.handoverInstructions : null,
-        },
+        claim: sanitizeClaimForViewer(claim, user.id),
         role: isFinder ? ("finder" as const) : ("claimant" as const),
         match,
         lostReport: lostReport
           ? sanitizeReportForViewer(lostReport, {
               viewerId: user.id,
               isApprovedClaimant,
+              isMatchedParticipant: true,
             })
           : null,
         foundReport: foundReport
           ? sanitizeReportForViewer(foundReport, {
               viewerId: user.id,
               isApprovedClaimant,
+              isMatchedParticipant: true,
             })
           : null,
       };

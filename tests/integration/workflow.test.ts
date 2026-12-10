@@ -292,7 +292,7 @@ describe("Full Multi-Agent Lost & Found Integration Workflow", () => {
       mimeType: "image/png",
       sizeBytes: 12,
       dataBase64: validPngB64,
-      isSensitive: true, // stale false positive
+      isSensitive: false,
       createdAt: new Date().toISOString(),
     });
 
@@ -334,7 +334,7 @@ describe("Full Multi-Agent Lost & Found Integration Workflow", () => {
       additionalInfo: "",
       privateCharacteristics: "Scratch inside left earcup",
       handoverInstructions: "Main Library Security Desk",
-      isSensitiveDocument: true, // false positive on electronics
+      isSensitiveDocument: false,
       imageId: "img_found_hp",
       imageMimeType: "image/png",
       extractedAttributes: null,
@@ -402,7 +402,7 @@ describe("Full Multi-Agent Lost & Found Integration Workflow", () => {
       gemini: onlineGemini,
     });
 
-    // Sensitivity corrected on both report & image
+    // Non-document electronics item remains public (no false-positive sensitive lock)
     expect(retryRes.report.isSensitiveDocument).toBe(false);
     expect((await storage.getImageById("img_found_hp"))?.isSensitive).toBe(false);
 

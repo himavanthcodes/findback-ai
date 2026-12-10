@@ -83,10 +83,18 @@ export interface GeminiClientLike {
   };
 }
 
+export type GeminiVerificationState =
+  | "unconfigured"
+  | "configured_unverified"
+  | "verified"
+  | "degraded"
+  | "unavailable";
+
 export interface GeminiHealthStatus {
   configured: boolean;
   generationReady: boolean;
-  status: "connected" | "degraded" | "unconfigured";
+  verificationState: GeminiVerificationState;
+  status: "connected" | "configured" | "degraded" | "unavailable" | "unconfigured";
   primaryModel: string;
   fallbackModel: string;
   activeModelUsed?: string;
@@ -270,6 +278,7 @@ export class GeminiProvider {
     schema: Record<string, unknown>;
     validator: z.ZodType<T>;
     timeoutMs?: number;
+    deadlineAt?: number;
   }): Promise<{ data: T; meta: GeminiCallMeta }> {
     if (!this.isConfigured()) {
       throw new Error("GEMINI_API_KEY is not configured.");
@@ -289,20 +298,28 @@ export class GeminiProvider {
       const isFallback = mIdx > 0;
       const hasFallbackRemaining = mIdx < modelsToTry.length - 1;
 
+      if (params.deadlineAt && Date.now() >= params.deadlineAt - 1200) {
+        throw new Error("Agent pipeline deadline budget reached before model invocation.");
+      }
+
       const cooldownReason = this.isModelInCooldown(model);
       if (cooldownReason && hasFallbackRemaining) {
         primaryFailureReason = cooldownReason;
         continue;
       }
 
-      // If a fallback model exists, do at most 1 attempt on primary for 429/unavailable,
-      // and at most 2 attempts (1 transient retry) on 5xx/timeout so total latency stays fast.
-      const maxAttempts = hasFallbackRemaining ? 2 : 2;
+      const maxAttempts = 2;
 
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         const callStart = Date.now();
         try {
-          const timeoutMs = params.timeoutMs ?? 18000;
+          const remainingMs = params.deadlineAt
+            ? Math.max(0, params.deadlineAt - Date.now())
+            : (params.timeoutMs ?? 15000);
+          if (params.deadlineAt && remainingMs < 1500) {
+            throw new Error("Shared request deadline budget exhausted.");
+          }
+          const timeoutMs = Math.min(params.timeoutMs ?? 15000, remainingMs);
           const interactionPromise = client.interactions.create(
             {
               model,
@@ -400,11 +417,44 @@ export class GeminiProvider {
     throw new Error(summary.reason);
   }
 
+  getPassiveHealthStatus(): GeminiHealthStatus {
+    if (!this.isConfigured()) {
+      return {
+        configured: false,
+        generationReady: false,
+        verificationState: "unconfigured",
+        status: "unconfigured",
+        primaryModel: this.primaryModel,
+        fallbackModel: this.fallbackModel,
+        checkedAt: new Date().toISOString(),
+        message:
+          "GEMINI_API_KEY is not configured. Running in deterministic fallback mode.",
+      };
+    }
+
+    if (this.cachedHealth && Date.now() < this.cachedHealth.expiresAt) {
+      return this.cachedHealth.status;
+    }
+
+    return {
+      configured: true,
+      generationReady: false,
+      verificationState: "configured_unverified",
+      status: "configured",
+      primaryModel: this.primaryModel,
+      fallbackModel: this.fallbackModel,
+      checkedAt: new Date().toISOString(),
+      message:
+        "Gemini API credentials configured (unverified). Use authenticated AI diagnostics (?checkAi=true) to verify live generation.",
+    };
+  }
+
   async verifyModelHealth(force = false): Promise<GeminiHealthStatus> {
     if (!this.isConfigured()) {
       return {
         configured: false,
         generationReady: false,
+        verificationState: "unconfigured",
         status: "unconfigured",
         primaryModel: this.primaryModel,
         fallbackModel: this.fallbackModel,
@@ -429,12 +479,13 @@ export class GeminiProvider {
           required: ["ok"],
         },
         validator: z.object({ ok: z.boolean() }),
-        timeoutMs: 10000,
+        timeoutMs: 9000,
       });
 
       const status: GeminiHealthStatus = {
         configured: true,
         generationReady: true,
+        verificationState: meta.usedFallback ? "degraded" : "verified",
         status: meta.usedFallback ? "degraded" : "connected",
         primaryModel: this.primaryModel,
         fallbackModel: this.fallbackModel,
@@ -444,24 +495,27 @@ export class GeminiProvider {
         message: meta.usedFallback
           ? `Primary model (${this.primaryModel}) unavailable (${
               meta.primaryFailureReason || "rate limit"
-            }); connected via fallback (${meta.modelUsed}).`
-          : `Connected and verified (${meta.modelUsed}).`,
+            }); verified via fallback (${meta.modelUsed}).`
+          : `Live generation verified (${meta.modelUsed}).`,
       };
       this.cachedHealth = { status, expiresAt: Date.now() + 3 * 60 * 1000 };
       return status;
     } catch (err) {
+      const reason = err instanceof Error ? err.message : "Gemini generation check failed.";
+      const isUnavailable =
+        reason.toLowerCase().includes("unavailable") ||
+        reason.toLowerCase().includes("authentication") ||
+        reason.toLowerCase().includes("quota");
       const status: GeminiHealthStatus = {
         configured: true,
         generationReady: false,
-        status: "degraded",
+        verificationState: isUnavailable ? "unavailable" : "degraded",
+        status: isUnavailable ? "unavailable" : "degraded",
         primaryModel: this.primaryModel,
         fallbackModel: this.fallbackModel,
-        primaryError: err instanceof Error ? err.message : undefined,
+        primaryError: reason,
         checkedAt: new Date().toISOString(),
-        message:
-          err instanceof Error
-            ? `${err.message} Deterministic fallback remains active.`
-            : "Gemini generation check failed. Deterministic fallback remains active.",
+        message: `${reason} Deterministic fallback remains active.`,
       };
       this.cachedHealth = { status, expiresAt: Date.now() + 60 * 1000 };
       return status;
@@ -477,6 +531,7 @@ export class GeminiProvider {
     additionalInfo: string;
     imageBase64?: string | null;
     imageMimeType?: string | null;
+    deadlineAt?: number;
   }): Promise<{ attributes: ItemAttributes; meta: GeminiCallMeta }> {
     const safePayload = [
       "<user_report_data>",
@@ -549,7 +604,8 @@ export class GeminiProvider {
         ],
       },
       validator: itemExtractionResponseSchema,
-      timeoutMs: params.imageBase64 ? 20000 : 12000,
+      timeoutMs: params.imageBase64 ? 14000 : 10000,
+      deadlineAt: params.deadlineAt,
     });
 
     return {
@@ -570,6 +626,7 @@ export class GeminiProvider {
     foundImageMimeType: string;
     lostItemName: string;
     foundItemName: string;
+    deadlineAt?: number;
   }): Promise<{
     similarityScore: number;
     rationale: string;
@@ -621,7 +678,8 @@ export class GeminiProvider {
         ],
       },
       validator: visualComparisonResponseSchema,
-      timeoutMs: 22000,
+      timeoutMs: 14000,
+      deadlineAt: params.deadlineAt,
     });
 
     return {
@@ -632,7 +690,8 @@ export class GeminiProvider {
   }
 
   async generateVerificationQuestions(
-    foundReport: ReportRecord
+    foundReport: ReportRecord,
+    deadlineAt?: number
   ): Promise<{ questions: VerificationQuestion[]; meta: GeminiCallMeta }> {
     const payload = [
       "<user_report_data>",
@@ -669,16 +728,47 @@ export class GeminiProvider {
         required: ["questions"],
       },
       validator: verificationQuestionsResponseSchema,
-      timeoutMs: 12000,
+      timeoutMs: 11000,
+      deadlineAt,
     });
 
-    return { questions: data.questions, meta };
+    // Guarantee unique question IDs and reject prompts that leak protected private evidence words
+    const publicWords = new Set(
+      `${foundReport.itemName} ${foundReport.description} ${foundReport.color} ${foundReport.brand}`
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 4)
+    );
+    const secretWords = new Set(
+      foundReport.privateCharacteristics
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 4 && !publicWords.has(w))
+    );
+
+    const sanitizedQuestions = data.questions.map((q, idx) => {
+      const promptTokens = q.prompt
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((w) => w.length >= 4);
+      const leaksSecret = promptTokens.some((tok) => secretWords.has(tok));
+      return {
+        id: `q_${idx + 1}_${crypto.randomUUID().slice(0, 6)}`,
+        prompt: leaksSecret
+          ? `Describe any unique markings, attachments, or identifying characteristics related to ${q.focusArea.toLowerCase()} on this item.`
+          : q.prompt,
+        focusArea: q.focusArea,
+      };
+    });
+
+    return { questions: sanitizedQuestions, meta };
   }
 
   async evaluateVerificationAnswers(params: {
     foundReport: ReportRecord;
     questions: VerificationQuestion[];
     answers: Array<{ questionId: string; answer: string }>;
+    deadlineAt?: number;
   }): Promise<{ evaluation: VerificationEvaluation; meta: GeminiCallMeta }> {
     const qaLines = params.questions
       .map((q) => {
@@ -730,7 +820,8 @@ export class GeminiProvider {
         ],
       },
       validator: verificationEvaluationResponseSchema,
-      timeoutMs: 12000,
+      timeoutMs: 11000,
+      deadlineAt: params.deadlineAt,
     });
 
     return {

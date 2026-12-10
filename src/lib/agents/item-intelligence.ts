@@ -13,13 +13,15 @@ function resolveSensitiveClassification(
   const combinedText = `${report.itemName} ${report.description} ${report.additionalInfo}`;
   const keywordMatch = hasSensitiveDocumentKeywords(combinedText);
 
-  if (report.category === "id_cards_documents" || suggestedSensitive || keywordMatch) {
-    return true;
-  }
-
-  // Non-document items (e.g. electronics/headphones) should not remain locked as sensitive
-  // documents when both category and AI/keyword analysis confirm no personal identity document.
-  return false;
+  // Never automatically downgrade an existing or user-marked sensitive classification to public.
+  // An item becomes sensitive if user marked it, category is id_cards_documents, keywords match, or AI detects an ID/card.
+  return Boolean(
+    report.isSensitiveDocument ||
+      report.userMarkedSensitive ||
+      report.category === "id_cards_documents" ||
+      suggestedSensitive ||
+      keywordMatch
+  );
 }
 
 export interface ItemIntelligenceOutput {
@@ -38,9 +40,17 @@ export async function runItemIntelligenceAgent(params: {
   gemini: GeminiProvider;
   workflowId: string;
   forceReanalyze?: boolean;
+  deadlineAt?: number;
 }): Promise<ItemIntelligenceOutput> {
   const start = Date.now();
-  const { report, storage, gemini, workflowId, forceReanalyze } = params;
+  const { report, storage, gemini, workflowId, forceReanalyze, deadlineAt } =
+    params;
+
+  const eventMeta = {
+    isDemo: Boolean(report.isDemo),
+    ...(report.demoWorkspaceId ? { demoWorkspaceId: report.demoWorkspaceId } : {}),
+    participantIds: [report.userId],
+  };
 
   // Reuse cached extracted attributes unless explicitly retried
   if (
@@ -51,6 +61,7 @@ export async function runItemIntelligenceAgent(params: {
     const event: AgentEventRecord = {
       id: `evt_${crypto.randomUUID()}`,
       workflowId,
+      ...eventMeta,
       agentName: "ItemIntelligenceAgent",
       action: "reuse_cached_attributes",
       status: "skipped",
@@ -84,6 +95,7 @@ export async function runItemIntelligenceAgent(params: {
         additionalInfo: report.additionalInfo,
         imageBase64,
         imageMimeType,
+        deadlineAt,
       });
 
       const isSensitive = resolveSensitiveClassification(
@@ -112,6 +124,7 @@ export async function runItemIntelligenceAgent(params: {
       const event: AgentEventRecord = {
         id: `evt_${crypto.randomUUID()}`,
         workflowId,
+        ...eventMeta,
         agentName: "ItemIntelligenceAgent",
         action: imageBase64 ? "multimodal_image_and_text_analysis" : "text_attribute_extraction",
         status: "completed",
@@ -152,6 +165,7 @@ export async function runItemIntelligenceAgent(params: {
       const event: AgentEventRecord = {
         id: `evt_${crypto.randomUUID()}`,
         workflowId,
+        ...eventMeta,
         agentName: "ItemIntelligenceAgent",
         action: "deterministic_fallback_extraction",
         status: "degraded",
@@ -190,6 +204,7 @@ export async function runItemIntelligenceAgent(params: {
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
+    ...eventMeta,
     agentName: "ItemIntelligenceAgent",
     action: "deterministic_attribute_extraction",
     status: "degraded",

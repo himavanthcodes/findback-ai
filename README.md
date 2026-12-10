@@ -66,30 +66,45 @@ FindBack AI autonomously analyzes images, descriptions, timestamps, and location
 
 ## Automated Test Results & Performance
 
+- `pnpm install --frozen-lockfile`: **Passed** (pinned `packageManager: pnpm@12.9.1`, `.github/workflows/ci.yml` CI verified for clean Linux checkouts)
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors)
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings)
-- `pnpm test` (`vitest run`): **29/29 passed** across 5 unit/integration files (plus 1 live Firestore test run separately via `RUN_LIVE_FIRESTORE_TEST=true`)
-- Live Firestore Smoke Test (`tests/integration/firestore-smoke.test.ts`): **1/1 passed** (`25.4s` full Lost → Found → Match → Verification → Approval → Recovery + inline compressed image + oversized rejection against `findback-ai-4163a`)
-- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`8.4s` — full recovery workflow + My Reports search/edit/delete + mobile overflow & keyboard skip-link check)
-- `pnpm build` (`next build`): **Passed**
-- **Gemini Multimodal Latency:** Optimized from **74–93s** down to **~5.5s** total round-trip (item extraction + dual-image visual comparison on compressed 2.5 MB uploads).
+- `pnpm test` (`vitest run`): **43/43 passed** across 8 unit/integration files (plus 1 live Firestore test gated by `RUN_LIVE_FIRESTORE_TEST=true`)
+- Live Firestore Smoke Test (`tests/integration/firestore-smoke.test.ts`): **1/1 passed** (`12.29s` atomic transactions + full Lost → Found → Match → Verification → Approval → Recovery + inline compressed image + oversized rejection against `findback-ai-4163a`)
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`15.1s` using Playwright managed Chromium — full recovery workflow + My Reports search/edit/delete + mobile overflow & keyboard skip-link check)
+- `pnpm build` & `VERCEL=1 pnpm build`: **Passed**
+- **Gemini Multimodal Latency:** Optimized from **74–93s** down to **~5.5s** total round-trip, strictly bounded within shared serverless deadlines (`20s` pipeline deadline inside `maxDuration=30`).
 
 ---
 
-## Local Setup & Environment Variables
+## Local & Evaluator Setup (No Private Credentials Required)
 
-1. Install dependencies:
+Evaluators can run the full test suite, build, and local app without Gemini or Google Cloud credentials (the app automatically runs in deterministic matching mode and can use an isolated local file adapter for test/evaluation runs, while preserving fail-closed production persistence when `ALLOW_LOCAL_STORAGE_IN_PROD` is unset):
+
+1. Install dependencies (Node.js >= 20, `pnpm@12.9.1`):
    ```bash
-   pnpm install
+   pnpm install --frozen-lockfile
    ```
-2. Copy `.env.example` to `.env.local` and configure:
+2. Run static checks, automated unit/integration tests, and production build:
+   ```bash
+   pnpm typecheck
+   pnpm lint
+   pnpm test
+   pnpm build
+   ```
+3. Run Playwright end-to-end tests using managed Chromium:
+   ```bash
+   pnpm exec playwright install chromium
+   pnpm exec playwright test
+   ```
+4. For local development with optional Gemini/Firestore integration, copy `.env.example` to `.env.local` and configure:
    - `PORT=8080`
    - `AUTH_SECRET=<cryptographically-random-secret-min-32-chars>`
    - `GEMINI_API_KEY=<your-gemini-api-key>`
    - `GEMINI_MODEL=gemini-3.5-flash-lite`
    - `GEMINI_FALLBACK_MODEL=gemini-3.8-flash`
-   - `FIREBASE_PROJECT_ID=findback-ai-4163a` (enables Firestore; ADC locally or Cloud Run service account in production)
-3. Start development server:
+   - `FIREBASE_PROJECT_ID=findback-ai-4163a` (or omit locally to use isolated `.local-data` dev storage)
+5. Start development server:
    ```bash
    pnpm dev
    ```

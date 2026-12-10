@@ -1,6 +1,9 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { isReportEffectivelySensitive, sameDemoCohort } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
+
+export const dynamic = "force-dynamic";
 
 export async function GET(
   _req: Request,
@@ -14,11 +17,51 @@ export async function GET(
     return NextResponse.json({ error: "Image not found." }, { status: 404 });
   }
 
-  const report = await storage.getReportById(image.reportId);
-  const isSensitive = image.isSensitive || Boolean(report?.isSensitiveDocument);
+  const [report, user] = await Promise.all([
+    storage.getReportById(image.reportId),
+    getAuthenticatedUser(storage),
+  ]);
+
+  if (!report) {
+    return NextResponse.json({ error: "Image report not found." }, { status: 404 });
+  }
+
+  const isOwner = Boolean(user && user.id === image.ownerId);
+
+  if (report.isDemo || image.isDemo) {
+    if (
+      !user ||
+      !sameDemoCohort(
+        { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+        {
+          isDemo: Boolean(report.isDemo || image.isDemo),
+          demoWorkspaceId: report.demoWorkspaceId ?? image.demoWorkspaceId,
+        }
+      )
+    ) {
+      return NextResponse.json(
+        { error: "Demo workspace isolation restricts access to this image." },
+        { status: 403 }
+      );
+    }
+  } else if (user?.isDemo) {
+    return NextResponse.json(
+      { error: "Demo accounts cannot view real campus user images." },
+      { status: 403 }
+    );
+  }
+
+  if (report.isArchived && !isOwner) {
+    return NextResponse.json(
+      { error: "Access restricted: archived report image is private." },
+      { status: 403 }
+    );
+  }
+
+  const isSensitive =
+    image.isSensitive || isReportEffectivelySensitive(report);
 
   if (isSensitive) {
-    const user = await getAuthenticatedUser(storage);
     if (!user) {
       return NextResponse.json(
         { error: "Authentication required to access restricted item image." },
@@ -26,13 +69,16 @@ export async function GET(
       );
     }
 
-    const isOwner = user.id === image.ownerId;
     let isApprovedClaimant = false;
-    if (!isOwner && report) {
+    if (!isOwner) {
       const claims = await storage.listClaimsForUser(user.id);
       isApprovedClaimant = claims.some(
         (c) =>
           c.claimantId === user.id &&
+          sameDemoCohort(
+            { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+            { isDemo: c.isDemo, demoWorkspaceId: c.demoWorkspaceId }
+          ) &&
           (c.foundReportId === report.id || c.lostReportId === report.id) &&
           (c.status === "approved" || c.status === "recovered")
       );
@@ -56,7 +102,7 @@ export async function GET(
       "Content-Type": image.mimeType,
       "Content-Length": String(bytes.length),
       "X-Content-Type-Options": "nosniff",
-      "Cache-Control": isSensitive ? "private, no-store" : "private, max-age=300",
+      "Cache-Control": isSensitive || report.isDemo ? "private, no-store" : "private, max-age=300",
     },
   });
 }

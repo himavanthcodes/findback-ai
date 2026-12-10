@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { sanitizeReportForViewer } from "@/lib/sanitize";
+import { sameDemoCohort, sanitizeReportForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
@@ -15,7 +15,15 @@ export async function GET() {
     );
   }
 
-  const matches = await storage.listMatchesForUser(user.id);
+  const rawMatches = await storage.listMatchesForUser(user.id);
+  const matches = rawMatches.filter(
+    (m) =>
+      m.status !== "dismissed" &&
+      sameDemoCohort(
+        { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+        { isDemo: m.isDemo, demoWorkspaceId: m.demoWorkspaceId }
+      )
+  );
   const enriched = await Promise.all(
     matches.map(async (match) => {
       const [lostReport, foundReport, claim] = await Promise.all([
@@ -37,12 +45,14 @@ export async function GET() {
           ? sanitizeReportForViewer(lostReport, {
               viewerId: user.id,
               isApprovedClaimant,
+              isMatchedParticipant: true,
             })
           : null,
         foundReport: foundReport
           ? sanitizeReportForViewer(foundReport, {
               viewerId: user.id,
               isApprovedClaimant,
+              isMatchedParticipant: true,
             })
           : null,
         claim: claim

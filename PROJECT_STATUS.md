@@ -1,9 +1,26 @@
 # FindBack AI — Project Status
 
 **Last Updated:** 2026-12-10  
-**Current Phase:** Master Prompt 2 — Final Optimization, Security, Report Management, Testing & Deployment Readiness Complete
+**Current Phase:** Master Prompt 3 — Critical Security, Concurrency, Lifecycle, Production Reliability & Evaluator Compatibility Complete
 
 ## Completed Milestones
+
+- [x] **Master Prompt 3 Priority 1 — Security & Privacy:**
+  - Implemented centralized `sanitizeClaimForViewer` (`src/lib/sanitize.ts`) and applied across `/api/claims`, `/api/claims/[id]/verify`, `/api/claims/[id]/decision`, and `/api/matches/[id]/claim` (claimants never receive internal `evaluation` summaries, `matchRatio`, or unauthorized `handoverInstructions`).
+  - Added atomic multi-document transactions (`beginTransaction`/`:commit` in `FirestoreStorageAdapter`, serialized write-locks in `LocalJsonStorageAdapter`) preventing conflicting double approvals, concurrent verification attempt-limit bypass, duplicate matches, duplicate claims, and duplicate notifications (`src/lib/storage/*`).
+  - Preserved user-marked image sensitivity flags (`userMarkedSensitive`), defaulted unscreened/errored images safely, redacted sensitive `extractedAttributes`/`distinguishingCues`, and enforced demo workspace isolation in `/api/images/[id]`.
+  - Secured `/api/agents/events` with workspace/role-aware anonymization (`sanitizeAgentEventForViewer`) and passive config status (no Gemini call per telemetry load).
+  - Implemented signed per-browser `demoWorkspaceId` isolation across `/api/auth/demo`, `/api/auth/login`, `/api/auth/me`, reports, matches, claims, images, notifications, and agent events.
+- [x] **Master Prompt 3 Priority 2 — Problem Statement Alignment:**
+  - Dismissed stale/incompatible matches to `dismissed` and reconciled report states in `src/lib/agents/match-detective.ts` without altering approved/recovered matches.
+  - Restricted `orchestrateRetryAnalysis` and evidence-changing edits on terminal (`approved`/`recovered`/`cancelled`) and active-claim reports.
+  - Added strict verification question-ID uniqueness & submission validation (`validateSubmittedVerificationAnswers`: rejects unknown, duplicate, missing, and extra answers) + non-leaking secret token sanitization.
+  - Preserved recovery lifecycle integrity on rejection, withdrawal, cancellation, and deletion cleanup (including notification cleanup and reopening eligible items).
+- [x] **Master Prompt 3 Priority 3 & 4 — Reliability, Health & Clean-Environment Compatibility:**
+  - Enforced shared `20s` pipeline deadline (`AGENT_PIPELINE_DEADLINE_MS`) across `GeminiProvider`, `ItemIntelligenceAgent`, `MatchDetectiveAgent` (ranked candidates, max 2 visual calls), and `OwnershipVerificationAgent`.
+  - Separated `/api/health` modes (`?probe=live`, default DB readiness, `?includeStats=true`, authenticated/rate-limited `?checkAi=true` distinguishing `unconfigured`, `configured_unverified`, `verified`, `degraded`, `unavailable`).
+  - Added Firestore pagination (`nextPageToken`), `consumeRateLimit` support, and real `Date.now()` elapsed measurements in `coordinator.ts`.
+  - Pinned `packageManager: pnpm@12.9.1`, enabled Corepack in `Dockerfile` base stage, configured Playwright to use managed Chromium, verified `pnpm install --frozen-lockfile`, and added `.github/workflows/ci.yml`.
 
 - [x] **P0 — Production Persistence & Cloud Run Readiness:**
   - Verified live Firestore Native (`findback-ai-4163a`, `asia-south1`) persistence and restart-safe recovery workflow (`tests/integration/firestore-smoke.test.ts`).
@@ -27,24 +44,25 @@
 
 ## Actual Test Results
 
+- `pnpm install --frozen-lockfile`: **Passed** (verified with `packageManager: pnpm@12.9.1`).
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors).
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings).
-- `pnpm test` (`vitest run`): **29 passed | 1 skipped (live Firestore test gated by env)** across 5+1 files (`tests/unit/scoring.test.ts` 12 tests, `tests/unit/verification-and-security.test.ts` 7 tests, `tests/unit/gemini.test.ts` 5 tests, `tests/integration/workflow.test.ts` 2 tests, `tests/integration/report-management.test.ts` 3 tests).
-- `RUN_LIVE_FIRESTORE_TEST=true vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`25.4s` against live Firestore `findback-ai-4163a` in `asia-south1`).
-- `pnpm build` (`next build`): **Passed** (all routes compiled cleanly).
-- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`8.4s` in Chromium).
-- `pnpm audit --prod`: **0 high/critical vulnerabilities** (1 moderate transitive advisory in `google-auth-library > gaxios > uuid`).
+- `pnpm test` (`vitest run`): **43 passed | 1 skipped (live Firestore test gated by env)** across 8+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 7, `api-routes-privacy.test.ts` 2).
+- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`12.29s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
+- `pnpm build` & `VERCEL=1 pnpm build`: **Passed** (all routes compiled cleanly).
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`15.1s` using Playwright managed Chromium).
 
 ## Known Blockers & Limitations
 
+- **Docker Build Local Verification:** `docker` CLI is unavailable on this Windows host, so `Dockerfile` was hardened (`corepack enable pnpm` in `base` stage) via static inspection but not built locally with Docker.
 - **Cloud Run Billing / API Enablement:** `findback-ai-4163a` currently has `billingEnabled: false` and `run.googleapis.com` disabled; live Cloud Run deployment awaits billing/credits activation.
-- **Previously Exposed Local Keys:** Any Gemini key previously used during local testing should be rotated in Google AI Studio and injected via Cloud Run Secret Manager before public deployment.
+- **Previously Exposed Local Keys:** Any Gemini key previously used during local testing should be rotated in Google AI Studio before final competition submission.
 
 ## Current Git Checkpoint
 
-- Branch: `main` (updating with Master Prompt 2 commit next).
+- Branch: `main` (updating with Master Prompt 3 fixes and evaluator compatibility updates).
 
 ## Next Priority
 
-1. Activate billing/credits on `findback-ai-4163a`, enable Cloud Run APIs, rotate `GEMINI_API_KEY` + generate fresh `AUTH_SECRET`, and execute the `gcloud run deploy` command in `README.md`.
-2. Proceed to Master Prompt 3 after evaluating the live Cloud Run deployment.
+1. Verify automatic Vercel redeployment (`https://findback-ai-mu.vercel.app/api/health`) after pushing to `origin/main`.
+2. Rotate any dev Gemini key in Google AI Studio if desired and activate billing/credits on `findback-ai-4163a` before Cloud Run deployment.

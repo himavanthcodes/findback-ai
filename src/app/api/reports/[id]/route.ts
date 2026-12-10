@@ -8,7 +8,7 @@ import { optimizeImageForStorage } from "@/lib/ai/image-optimizer";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { sanitizeReportForViewer } from "@/lib/sanitize";
+import { sameDemoCohort, sanitizeReportForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 import { updateReportSchema, validateImageMagicBytes } from "@/lib/validation";
 
@@ -33,7 +33,13 @@ export async function GET(
   if (!report) {
     return NextResponse.json({ error: "Report not found." }, { status: 404 });
   }
-  if (report.userId !== user.id) {
+  if (
+    report.userId !== user.id ||
+    !sameDemoCohort(
+      { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+      { isDemo: report.isDemo, demoWorkspaceId: report.demoWorkspaceId }
+    )
+  ) {
     return NextResponse.json(
       { error: "You are not authorized to access this private report." },
       { status: 403 }
@@ -137,6 +143,7 @@ export async function PATCH(
     const result = await orchestrateUpdateReport({
       reportId: id,
       actorId: user.id,
+      actorDemoWorkspaceId: user.demoWorkspaceId,
       action: data.action,
       patch: {
         ...(data.itemName !== undefined ? { itemName: data.itemName } : {}),
@@ -208,6 +215,7 @@ export async function DELETE(
     const res = await orchestrateDeleteReport({
       reportId: id,
       actorId: user.id,
+      actorDemoWorkspaceId: user.demoWorkspaceId,
       storage,
     });
     return NextResponse.json({ ok: true, deletedMatches: res.deletedMatches });

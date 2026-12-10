@@ -20,20 +20,41 @@ import type {
 export async function generateVerificationQuestionsForClaim(params: {
   foundReport: ReportRecord;
   matchId: string;
+  claimantId?: string;
   storage: StorageAdapter;
   gemini: GeminiProvider;
   workflowId: string;
+  deadlineAt?: number;
 }): Promise<{ questions: VerificationQuestion[]; event: AgentEventRecord }> {
   const start = Date.now();
-  const { foundReport, matchId, storage, gemini, workflowId } = params;
+  const {
+    foundReport,
+    matchId,
+    claimantId,
+    storage,
+    gemini,
+    workflowId,
+    deadlineAt,
+  } = params;
+
+  const eventMeta = {
+    isDemo: Boolean(foundReport.isDemo),
+    ...(foundReport.demoWorkspaceId
+      ? { demoWorkspaceId: foundReport.demoWorkspaceId }
+      : {}),
+    participantIds: claimantId
+      ? [foundReport.userId, claimantId]
+      : [foundReport.userId],
+  };
 
   if (gemini.isConfigured()) {
     try {
       const { questions, meta } =
-        await gemini.generateVerificationQuestions(foundReport);
+        await gemini.generateVerificationQuestions(foundReport, deadlineAt);
       const event: AgentEventRecord = {
         id: `evt_${crypto.randomUUID()}`,
         workflowId,
+        ...eventMeta,
         agentName: "OwnershipVerificationAgent",
         action: "generate_verification_questions",
         status: "completed",
@@ -53,6 +74,7 @@ export async function generateVerificationQuestionsForClaim(params: {
       const event: AgentEventRecord = {
         id: `evt_${crypto.randomUUID()}`,
         workflowId,
+        ...eventMeta,
         agentName: "OwnershipVerificationAgent",
         action: "generate_verification_questions_fallback",
         status: "degraded",
@@ -71,6 +93,7 @@ export async function generateVerificationQuestionsForClaim(params: {
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
+    ...eventMeta,
     agentName: "OwnershipVerificationAgent",
     action: "generate_verification_questions_deterministic",
     status: "degraded",
@@ -94,6 +117,7 @@ export async function evaluateClaimAnswersWithAgent(params: {
   storage: StorageAdapter;
   gemini: GeminiProvider;
   workflowId: string;
+  deadlineAt?: number;
 }): Promise<{ evaluation: VerificationEvaluation; event: AgentEventRecord }> {
   const start = Date.now();
   const {
@@ -106,7 +130,16 @@ export async function evaluateClaimAnswersWithAgent(params: {
     storage,
     gemini,
     workflowId,
+    deadlineAt,
   } = params;
+
+  const eventMeta = {
+    isDemo: Boolean(foundReport.isDemo || lostReport.isDemo),
+    ...(foundReport.demoWorkspaceId
+      ? { demoWorkspaceId: foundReport.demoWorkspaceId }
+      : {}),
+    participantIds: [foundReport.userId, lostReport.userId],
+  };
 
   if (gemini.isConfigured()) {
     try {
@@ -114,11 +147,13 @@ export async function evaluateClaimAnswersWithAgent(params: {
         foundReport,
         questions,
         answers,
+        deadlineAt,
       });
 
       const event: AgentEventRecord = {
         id: `evt_${crypto.randomUUID()}`,
         workflowId,
+        ...eventMeta,
         agentName: "OwnershipVerificationAgent",
         action: "evaluate_verification_answers",
         status: "completed",
@@ -148,6 +183,7 @@ export async function evaluateClaimAnswersWithAgent(params: {
       const event: AgentEventRecord = {
         id: `evt_${crypto.randomUUID()}`,
         workflowId,
+        ...eventMeta,
         agentName: "OwnershipVerificationAgent",
         action: "evaluate_verification_answers_fallback",
         status: "degraded",
@@ -171,6 +207,7 @@ export async function evaluateClaimAnswersWithAgent(params: {
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
+    ...eventMeta,
     agentName: "OwnershipVerificationAgent",
     action: "evaluate_verification_answers_deterministic",
     status: "degraded",

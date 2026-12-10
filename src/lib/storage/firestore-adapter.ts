@@ -9,10 +9,27 @@ import type {
   ImageRecord,
   MatchRecord,
   NotificationRecord,
+  RateLimitBucket,
+  RecoveryStatus,
   ReportRecord,
   UserRecord,
+  VerificationAnswer,
+  VerificationEvaluation,
 } from "../types";
-import type { ReportFilter, StorageAdapter, StorageDiagnostics } from "./types";
+import {
+  isClaimTransitionAllowed,
+  isReportTransitionAllowed,
+  TERMINAL_REPORT_STATUSES,
+  validateSubmittedVerificationAnswers,
+  WorkflowTransactionError,
+} from "../workflow-transitions";
+import type {
+  AtomicClaimDecisionResult,
+  AtomicClaimReservationResult,
+  ReportFilter,
+  StorageAdapter,
+  StorageDiagnostics,
+} from "./types";
 
 interface FirestoreDoc {
   name?: string;
@@ -130,6 +147,8 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       "matchId",
       "claimantId",
       "finderId",
+      "demoWorkspaceId",
+      "relatedReportId",
       "createdAt",
       "updatedAt",
     ];
@@ -143,6 +162,9 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     }
     if (typeof r.isDemo === "boolean") {
       fields.isDemo = { booleanValue: r.isDemo };
+    }
+    if (typeof r.isArchived === "boolean") {
+      fields.isArchived = { booleanValue: r.isArchived };
     }
     if (typeof r.read === "boolean") {
       fields.read = { booleanValue: r.read };
@@ -176,12 +198,50 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     return record;
   }
 
+  private docPath(collection: string, id: string): string {
+    return `projects/${this.projectId}/databases/(default)/documents/${collection}/${id}`;
+  }
+
+  private async putDocIfNotExists<T extends { id: string }>(
+    collection: string,
+    record: T
+  ): Promise<{ created: boolean; record: T }> {
+    const token = await this.getAccessToken();
+    const url = `${this.baseDocUrl}/${collection}/${encodeURIComponent(
+      record.id
+    )}?currentDocument.exists=false`;
+    const res = await fetch(url, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(this.encodeDoc(record)),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (res.status === 409) {
+      const existing = await this.getDoc<T>(collection, record.id);
+      if (existing) return { created: false, record: existing };
+    }
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      throw new Error(
+        `Firestore conditional write error (${res.status}): ${text.slice(0, 200)}`
+      );
+    }
+    return { created: true, record };
+  }
+
   private async getDocWithMeta<T>(
     collection: string,
-    id: string
+    id: string,
+    transaction?: string
   ): Promise<{ data: T; updateTime?: string } | null> {
     const token = await this.getAccessToken();
-    const url = `${this.baseDocUrl}/${collection}/${encodeURIComponent(id)}`;
+    const txQuery = transaction
+      ? `?transaction=${encodeURIComponent(transaction)}`
+      : "";
+    const url = `${this.baseDocUrl}/${collection}/${encodeURIComponent(id)}${txQuery}`;
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(10000),
@@ -192,6 +252,68 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     }
     const json = (await res.json()) as FirestoreDoc;
     return { data: this.decodeDoc<T>(json), updateTime: json.updateTime };
+  }
+
+  private async runFirestoreTransaction<T>(
+    fn: (tx: string) => Promise<{ writes: Array<Record<string, unknown>>; result: T }>
+  ): Promise<T> {
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const { transaction } = await this.requestJson<{ transaction: string }>(
+        `${this.baseDocUrl}:beginTransaction`,
+        {
+          method: "POST",
+          body: JSON.stringify({ options: { readWrite: {} } }),
+        }
+      );
+
+      let payload: { writes: Array<Record<string, unknown>>; result: T };
+      try {
+        payload = await fn(transaction);
+      } catch (err) {
+        await this.requestJson(`${this.baseDocUrl}:rollback`, {
+          method: "POST",
+          body: JSON.stringify({ transaction }),
+        }).catch(() => {});
+        throw err;
+      }
+
+      const token = await this.getAccessToken();
+      const res = await fetch(`${this.baseDocUrl}:commit`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          transaction,
+          writes: payload.writes,
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      if (res.ok) {
+        return payload.result;
+      }
+
+      const text = await res.text().catch(() => "");
+      const isContention =
+        res.status === 409 ||
+        text.includes("ABORTED") ||
+        text.includes("FAILED_PRECONDITION");
+      if (isContention && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 60 * attempt));
+        continue;
+      }
+      throw new WorkflowTransactionError(
+        `Transaction conflict while updating workflow state (${res.status}). Please retry.`,
+        res.status === 409 ? 409 : 500
+      );
+    }
+    throw new WorkflowTransactionError(
+      "Transaction conflict after retries.",
+      409
+    );
   }
 
   private async getDoc<T>(collection: string, id: string): Promise<T | null> {
@@ -216,18 +338,35 @@ export class FirestoreStorageAdapter implements StorageAdapter {
 
   private async listCollection<T>(
     collection: string,
-    pageSize = 200
+    pageSize = 200,
+    maxPages = 10
   ): Promise<T[]> {
-    const url = `${this.baseDocUrl}/${collection}?pageSize=${pageSize}`;
-    const res = await this.requestJson<{ documents?: FirestoreDoc[] }>(url);
-    return (res.documents || []).map((doc) => this.decodeDoc<T>(doc));
+    const all: T[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < maxPages; page += 1) {
+      const tokenParam = pageToken
+        ? `&pageToken=${encodeURIComponent(pageToken)}`
+        : "";
+      const url = `${this.baseDocUrl}/${collection}?pageSize=${Math.min(pageSize, 200)}${tokenParam}`;
+      const res = await this.requestJson<{
+        documents?: FirestoreDoc[];
+        nextPageToken?: string;
+      }>(url);
+      for (const doc of res.documents || []) {
+        all.push(this.decodeDoc<T>(doc));
+      }
+      if (!res.nextPageToken) break;
+      pageToken = res.nextPageToken;
+    }
+    return all;
   }
 
   private async queryEqual<T>(
     collection: string,
     field: string,
     value: string | boolean,
-    limit = 200
+    limit = 300,
+    transaction?: string
   ): Promise<T[]> {
     const typedValue =
       typeof value === "boolean"
@@ -240,6 +379,7 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       {
         method: "POST",
         body: JSON.stringify({
+          ...(transaction ? { transaction } : {}),
           structuredQuery: {
             from: [{ collectionId: collection }],
             where: {
@@ -325,32 +465,52 @@ export class FirestoreStorageAdapter implements StorageAdapter {
         "reports",
         "userId",
         filter.userId,
-        250
+        400
+      );
+    } else if (filter?.demoWorkspaceId) {
+      list = await this.queryEqual<ReportRecord>(
+        "reports",
+        "demoWorkspaceId",
+        filter.demoWorkspaceId,
+        400
       );
     } else if (filter?.type) {
       list = await this.queryEqual<ReportRecord>(
         "reports",
         "type",
         filter.type,
-        250
+        400
       );
     } else if (filter?.category) {
       list = await this.queryEqual<ReportRecord>(
         "reports",
         "category",
         filter.category,
-        250
+        400
       );
     } else {
-      list = await this.listCollection<ReportRecord>("reports", 250);
+      list = await this.listCollection<ReportRecord>("reports", 200);
     }
 
     if (filter?.userId) list = list.filter((r) => r.userId === filter.userId);
     if (filter?.type) list = list.filter((r) => r.type === filter.type);
     if (filter?.category) list = list.filter((r) => r.category === filter.category);
     if (filter?.status) list = list.filter((r) => r.status === filter.status);
+    if (filter?.demoWorkspaceId !== undefined) {
+      list = list.filter(
+        (r) => (r.demoWorkspaceId || "") === filter.demoWorkspaceId
+      );
+    }
+    if (filter?.includeArchived === false) {
+      list = list.filter((r) => !r.isArchived);
+    }
     list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-    if (filter?.limit && filter.limit > 0) list = list.slice(0, filter.limit);
+    const offset = filter?.offset && filter.offset > 0 ? filter.offset : 0;
+    if (filter?.limit && filter.limit > 0) {
+      list = list.slice(offset, offset + filter.limit);
+    } else if (offset > 0) {
+      list = list.slice(offset);
+    }
     return list;
   }
 
@@ -437,7 +597,8 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       match.foundReportId
     );
     if (existing) return existing;
-    return this.putDoc("matches", match);
+    const { record } = await this.putDocIfNotExists("matches", match);
+    return record;
   }
 
   async updateMatch(
@@ -504,12 +665,552 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async listAllMatches(): Promise<MatchRecord[]> {
-    const list = await this.listCollection<MatchRecord>("matches", 250);
+    const list = await this.listCollection<MatchRecord>("matches", 200);
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   async createClaim(claim: ClaimRecord): Promise<ClaimRecord> {
-    return this.putDoc("claims", claim);
+    const { record } = await this.putDocIfNotExists("claims", claim);
+    return record;
+  }
+
+  async createClaimAtomic(params: {
+    claim: ClaimRecord;
+    matchId: string;
+    lostReportId: string;
+    foundReportId: string;
+  }): Promise<{ created: boolean; claim: ClaimRecord }> {
+    return this.runFirestoreTransaction<{ created: boolean; claim: ClaimRecord }>(async (tx) => {
+      const existingByMatch = await this.queryEqual<ClaimRecord>(
+        "claims",
+        "matchId",
+        params.matchId,
+        5,
+        tx
+      );
+      if (existingByMatch.length > 0) {
+        return { writes: [], result: { created: false, claim: existingByMatch[0] } };
+      }
+
+      const [foundSnap, lostSnap, matchSnap, foundClaims] = await Promise.all([
+        this.getDocWithMeta<ReportRecord>("reports", params.foundReportId, tx),
+        this.getDocWithMeta<ReportRecord>("reports", params.lostReportId, tx),
+        this.getDocWithMeta<MatchRecord>("matches", params.matchId, tx),
+        this.queryEqual<ClaimRecord>(
+          "claims",
+          "foundReportId",
+          params.foundReportId,
+          50,
+          tx
+        ),
+      ]);
+
+      if (!foundSnap || !lostSnap || !matchSnap) {
+        throw new WorkflowTransactionError("Match or related reports missing.", 404);
+      }
+
+      const foundReport = foundSnap.data;
+      const lostReport = lostSnap.data;
+      if (
+        foundReport.isArchived ||
+        TERMINAL_REPORT_STATUSES.has(foundReport.status) ||
+        lostReport.isArchived ||
+        TERMINAL_REPORT_STATUSES.has(lostReport.status)
+      ) {
+        throw new WorkflowTransactionError(
+          "This item already has an approved or closed claim and cannot accept new claims.",
+          409
+        );
+      }
+
+      if (
+        foundClaims.some(
+          (c) => c.status === "approved" || c.status === "recovered"
+        )
+      ) {
+        throw new WorkflowTransactionError(
+          "This item already has an approved or recovered claim.",
+          409
+        );
+      }
+
+      const writes: Array<Record<string, unknown>> = [
+        {
+          update: {
+            name: this.docPath("claims", params.claim.id),
+            ...this.encodeDoc(params.claim),
+          },
+          currentDocument: { exists: false },
+        },
+        {
+          update: {
+            name: this.docPath("matches", matchSnap.data.id),
+            ...this.encodeDoc({
+              ...matchSnap.data,
+              status: "verification_pending",
+              updatedAt: params.claim.createdAt,
+            }),
+          },
+        },
+      ];
+
+      if (isReportTransitionAllowed(lostReport.status, "verification_pending")) {
+        writes.push({
+          update: {
+            name: this.docPath("reports", lostReport.id),
+            ...this.encodeDoc({
+              ...lostReport,
+              status: "verification_pending",
+              updatedAt: params.claim.createdAt,
+            }),
+          },
+        });
+      }
+      if (isReportTransitionAllowed(foundReport.status, "verification_pending")) {
+        writes.push({
+          update: {
+            name: this.docPath("reports", foundReport.id),
+            ...this.encodeDoc({
+              ...foundReport,
+              status: "verification_pending",
+              updatedAt: params.claim.createdAt,
+            }),
+          },
+        });
+      }
+
+      return { writes, result: { created: true, claim: params.claim } };
+    });
+  }
+
+  async reserveVerificationAttemptAtomic(params: {
+    claimId: string;
+    claimantId: string;
+    actorDemoWorkspaceId?: string;
+    maxAttempts: number;
+    answers: VerificationAnswer[];
+  }): Promise<AtomicClaimReservationResult> {
+    return this.runFirestoreTransaction(async (tx) => {
+      const snap = await this.getDocWithMeta<ClaimRecord>(
+        "claims",
+        params.claimId,
+        tx
+      );
+      if (!snap) {
+        throw new WorkflowTransactionError("Claim record not found.", 404);
+      }
+      const claim = snap.data;
+      if (claim.claimantId !== params.claimantId) {
+        throw new WorkflowTransactionError(
+          "Only the claimant may submit verification answers.",
+          403
+        );
+      }
+      if (
+        claim.isDemo &&
+        (claim.demoWorkspaceId || "") !== (params.actorDemoWorkspaceId || "")
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents accessing this claim.",
+          403
+        );
+      }
+      if (
+        claim.status !== "verification_pending" &&
+        claim.status !== "claim_review"
+      ) {
+        throw new WorkflowTransactionError(
+          `Verification is no longer open for claims in '${claim.status}' status.`,
+          409
+        );
+      }
+      const effectiveMax = Math.min(claim.maxAttempts, params.maxAttempts);
+      if (claim.attemptCount >= effectiveMax) {
+        throw new WorkflowTransactionError(
+          `Maximum verification attempts (${effectiveMax}) reached for this claim.`,
+          400
+        );
+      }
+
+      const validatedAnswers = validateSubmittedVerificationAnswers(
+        claim,
+        params.answers
+      );
+      const nextAttempt = claim.attemptCount + 1;
+      const now = new Date().toISOString();
+      const updated: ClaimRecord = {
+        ...claim,
+        answers: validatedAnswers,
+        attemptCount: nextAttempt,
+        updatedAt: now,
+      };
+
+      return {
+        writes: [
+          {
+            update: {
+              name: this.docPath("claims", updated.id),
+              ...this.encodeDoc(updated),
+            },
+          },
+        ],
+        result: { claim: updated, attemptNumber: nextAttempt },
+      };
+    });
+  }
+
+  async finalizeVerificationEvaluationAtomic(params: {
+    claimId: string;
+    expectedAttemptCount: number;
+    evaluation: VerificationEvaluation;
+  }): Promise<ClaimRecord> {
+    return this.runFirestoreTransaction(async (tx) => {
+      const snap = await this.getDocWithMeta<ClaimRecord>(
+        "claims",
+        params.claimId,
+        tx
+      );
+      if (!snap) {
+        throw new WorkflowTransactionError("Claim record not found.", 404);
+      }
+      const claim = snap.data;
+      const now = new Date().toISOString();
+      const nextStatus =
+        claim.status === "verification_pending" || claim.status === "claim_review"
+          ? "claim_review"
+          : claim.status;
+
+      const updated: ClaimRecord = {
+        ...claim,
+        evaluation: params.evaluation,
+        status: nextStatus,
+        updatedAt: now,
+      };
+
+      const writes: Array<Record<string, unknown>> = [
+        {
+          update: {
+            name: this.docPath("claims", updated.id),
+            ...this.encodeDoc(updated),
+          },
+        },
+      ];
+
+      if (nextStatus === "claim_review") {
+        const [matchSnap, lostSnap, foundSnap] = await Promise.all([
+          this.getDocWithMeta<MatchRecord>("matches", claim.matchId, tx),
+          this.getDocWithMeta<ReportRecord>("reports", claim.lostReportId, tx),
+          this.getDocWithMeta<ReportRecord>("reports", claim.foundReportId, tx),
+        ]);
+        if (matchSnap && matchSnap.data.status === "verification_pending") {
+          writes.push({
+            update: {
+              name: this.docPath("matches", matchSnap.data.id),
+              ...this.encodeDoc({
+                ...matchSnap.data,
+                status: "claim_review",
+                updatedAt: now,
+              }),
+            },
+          });
+        }
+        if (lostSnap && isReportTransitionAllowed(lostSnap.data.status, "claim_review")) {
+          writes.push({
+            update: {
+              name: this.docPath("reports", lostSnap.data.id),
+              ...this.encodeDoc({
+                ...lostSnap.data,
+                status: "claim_review",
+                updatedAt: now,
+              }),
+            },
+          });
+        }
+        if (foundSnap && isReportTransitionAllowed(foundSnap.data.status, "claim_review")) {
+          writes.push({
+            update: {
+              name: this.docPath("reports", foundSnap.data.id),
+              ...this.encodeDoc({
+                ...foundSnap.data,
+                status: "claim_review",
+                updatedAt: now,
+              }),
+            },
+          });
+        }
+      }
+
+      return { writes, result: updated };
+    });
+  }
+
+  async commitClaimDecisionAtomic(params: {
+    claimId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+    action: "approve" | "reject" | "recover" | "cancel";
+    decisionNote?: string;
+  }): Promise<AtomicClaimDecisionResult> {
+    return this.runFirestoreTransaction(async (tx) => {
+      const claimSnap = await this.getDocWithMeta<ClaimRecord>(
+        "claims",
+        params.claimId,
+        tx
+      );
+      if (!claimSnap) {
+        throw new WorkflowTransactionError("Claim record not found.", 404);
+      }
+      const claim = claimSnap.data;
+      if (
+        claim.isDemo &&
+        (claim.demoWorkspaceId || "") !== (params.actorDemoWorkspaceId || "")
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents acting on this claim.",
+          403
+        );
+      }
+
+      if (params.action === "cancel") {
+        if (
+          params.actorId !== claim.claimantId &&
+          params.actorId !== claim.finderId
+        ) {
+          throw new WorkflowTransactionError(
+            "Only claim participants can cancel a claim.",
+            403
+          );
+        }
+      } else if (params.actorId !== claim.finderId) {
+        throw new WorkflowTransactionError(
+          "Only the item finder may approve, reject, or confirm final recovery.",
+          403
+        );
+      }
+
+      const targetStatus =
+        params.action === "approve"
+          ? "approved"
+          : params.action === "reject"
+            ? "rejected"
+            : params.action === "recover"
+              ? "recovered"
+              : "cancelled";
+
+      if (!isClaimTransitionAllowed(claim.status, targetStatus)) {
+        throw new WorkflowTransactionError(
+          `Cannot transition claim from '${claim.status}' to '${targetStatus}'.`,
+          409
+        );
+      }
+
+      const [matchSnap, lostSnap, foundSnap, foundClaims, lostClaims] =
+        await Promise.all([
+          this.getDocWithMeta<MatchRecord>("matches", claim.matchId, tx),
+          this.getDocWithMeta<ReportRecord>("reports", claim.lostReportId, tx),
+          this.getDocWithMeta<ReportRecord>("reports", claim.foundReportId, tx),
+          this.queryEqual<ClaimRecord>(
+            "claims",
+            "foundReportId",
+            claim.foundReportId,
+            50,
+            tx
+          ),
+          this.queryEqual<ClaimRecord>(
+            "claims",
+            "lostReportId",
+            claim.lostReportId,
+            50,
+            tx
+          ),
+        ]);
+
+      const lostReport = lostSnap?.data ?? null;
+      const foundReport = foundSnap?.data ?? null;
+
+      if (params.action === "approve") {
+        if (
+          foundReport &&
+          (foundReport.status === "approved" || foundReport.status === "recovered")
+        ) {
+          throw new WorkflowTransactionError(
+            "Another claim for this found item has already been approved or recovered.",
+            409
+          );
+        }
+        if (
+          lostReport &&
+          (lostReport.status === "approved" || lostReport.status === "recovered")
+        ) {
+          throw new WorkflowTransactionError(
+            "This lost report already has an approved or recovered claim.",
+            409
+          );
+        }
+        const competing = [...foundClaims, ...lostClaims].find(
+          (other) =>
+            other.id !== claim.id &&
+            (other.status === "approved" || other.status === "recovered")
+        );
+        if (competing) {
+          throw new WorkflowTransactionError(
+            "Another claimant already holds an approved claim for this item.",
+            409
+          );
+        }
+      }
+
+      const now = new Date().toISOString();
+      const handoverInstructions =
+        targetStatus === "approved" || targetStatus === "recovered"
+          ? foundReport?.handoverInstructions || claim.handoverInstructions
+          : null;
+
+      const updatedClaim: ClaimRecord = {
+        ...claim,
+        status: targetStatus,
+        decisionNote: params.decisionNote ?? claim.decisionNote,
+        handoverInstructions,
+        updatedAt: now,
+      };
+
+      const writes: Array<Record<string, unknown>> = [
+        {
+          update: {
+            name: this.docPath("claims", updatedClaim.id),
+            ...this.encodeDoc(updatedClaim),
+          },
+        },
+      ];
+
+      let updatedMatch: MatchRecord | null = matchSnap?.data ?? null;
+      if (matchSnap) {
+        updatedMatch = {
+          ...matchSnap.data,
+          status: targetStatus,
+          updatedAt: now,
+        };
+        writes.push({
+          update: {
+            name: this.docPath("matches", updatedMatch.id),
+            ...this.encodeDoc(updatedMatch),
+          },
+        });
+      }
+
+      let updatedLost = lostReport;
+      let updatedFound = foundReport;
+      let reopenedLostStatus: RecoveryStatus | undefined;
+      let reopenedFoundStatus: RecoveryStatus | undefined;
+
+      if (targetStatus === "approved" || targetStatus === "recovered") {
+        if (
+          lostReport &&
+          isReportTransitionAllowed(lostReport.status, targetStatus)
+        ) {
+          updatedLost = { ...lostReport, status: targetStatus, updatedAt: now };
+          writes.push({
+            update: {
+              name: this.docPath("reports", updatedLost.id),
+              ...this.encodeDoc(updatedLost),
+            },
+          });
+        }
+        if (
+          foundReport &&
+          isReportTransitionAllowed(foundReport.status, targetStatus)
+        ) {
+          updatedFound = { ...foundReport, status: targetStatus, updatedAt: now };
+          writes.push({
+            update: {
+              name: this.docPath("reports", updatedFound.id),
+              ...this.encodeDoc(updatedFound),
+            },
+          });
+        }
+      } else {
+        const [lostMatches, foundMatches] = await Promise.all([
+          lostReport
+            ? this.queryEqual<MatchRecord>(
+                "matches",
+                "lostReportId",
+                lostReport.id,
+                50,
+                tx
+              )
+            : Promise.resolve([]),
+          foundReport
+            ? this.queryEqual<MatchRecord>(
+                "matches",
+                "foundReportId",
+                foundReport.id,
+                50,
+                tx
+              )
+            : Promise.resolve([]),
+        ]);
+
+        const isActiveMatch = (m: MatchRecord) =>
+          m.id !== claim.matchId &&
+          m.status !== "rejected" &&
+          m.status !== "cancelled" &&
+          m.status !== "dismissed";
+
+        if (
+          lostReport &&
+          !lostReport.isArchived &&
+          lostReport.status !== "recovered"
+        ) {
+          reopenedLostStatus = lostMatches.some(isActiveMatch)
+            ? "potential_match"
+            : "reported";
+          updatedLost = {
+            ...lostReport,
+            status: reopenedLostStatus,
+            updatedAt: now,
+          };
+          writes.push({
+            update: {
+              name: this.docPath("reports", updatedLost.id),
+              ...this.encodeDoc(updatedLost),
+            },
+          });
+        }
+
+        if (
+          foundReport &&
+          !foundReport.isArchived &&
+          foundReport.status !== "recovered"
+        ) {
+          reopenedFoundStatus = foundMatches.some(isActiveMatch)
+            ? "potential_match"
+            : "reported";
+          updatedFound = {
+            ...foundReport,
+            status: reopenedFoundStatus,
+            updatedAt: now,
+          };
+          writes.push({
+            update: {
+              name: this.docPath("reports", updatedFound.id),
+              ...this.encodeDoc(updatedFound),
+            },
+          });
+        }
+      }
+
+      return {
+        writes,
+        result: {
+          claim: updatedClaim,
+          match: updatedMatch,
+          lostReport: updatedLost,
+          foundReport: updatedFound,
+          reopenedLostStatus,
+          reopenedFoundStatus,
+        },
+      };
+    });
   }
 
   async updateClaim(
@@ -541,6 +1242,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     return claims[0] ?? null;
   }
 
+  async listClaimsByFoundReportId(foundReportId: string): Promise<ClaimRecord[]> {
+    return this.queryEqual<ClaimRecord>("claims", "foundReportId", foundReportId, 100);
+  }
+
   async listClaimsForUser(userId: string): Promise<ClaimRecord[]> {
     const [asClaimant, asFinder] = await Promise.all([
       this.queryEqual<ClaimRecord>("claims", "claimantId", userId, 150),
@@ -556,7 +1261,22 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   async createNotification(
     notification: NotificationRecord
   ): Promise<NotificationRecord> {
-    return this.putDoc("notifications", notification);
+    const { record } = await this.putDocIfNotExists("notifications", notification);
+    return record;
+  }
+
+  async deleteNotificationsByReportId(reportId: string): Promise<number> {
+    const items = await this.queryEqual<NotificationRecord>(
+      "notifications",
+      "relatedReportId",
+      reportId,
+      200
+    );
+    let count = 0;
+    for (const item of items) {
+      if (await this.deleteDoc("notifications", item.id)) count += 1;
+    }
+    return count;
   }
 
   async listNotificationsForUser(
@@ -566,9 +1286,29 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       "notifications",
       "userId",
       userId,
-      150
+      200
     );
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async countUnreadNotifications(
+    userId: string,
+    isDemo = false,
+    demoWorkspaceId?: string
+  ): Promise<number> {
+    const list = await this.queryEqual<NotificationRecord>(
+      "notifications",
+      "userId",
+      userId,
+      200
+    );
+    return list.filter((n) => {
+      if (n.read) return false;
+      if (isDemo) {
+        return (n.demoWorkspaceId || "") === (demoWorkspaceId || "");
+      }
+      return !n.isDemo;
+    }).length;
   }
 
   async markNotificationRead(
@@ -627,5 +1367,63 @@ export class FirestoreStorageAdapter implements StorageAdapter {
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
         .slice(0, limit);
     }
+  }
+
+  async consumeRateLimit(
+    key: string,
+    maxRequests: number,
+    windowMs: number
+  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds: number }> {
+    const safeId = `rl_${Buffer.from(key).toString("base64url").slice(0, 64)}`;
+    return this.runFirestoreTransaction<{
+      allowed: boolean;
+      remaining: number;
+      retryAfterSeconds: number;
+    }>(async (tx) => {
+      const now = Date.now();
+      const cutoff = now - windowMs;
+      const snap = await this.getDocWithMeta<RateLimitBucket>(
+        "rateLimits",
+        safeId,
+        tx
+      );
+      const existing = (snap?.data?.timestamps || []).filter((t) => t > cutoff);
+
+      if (existing.length >= maxRequests) {
+        const oldest = existing[0] ?? now;
+        return {
+          writes: [],
+          result: {
+            allowed: false,
+            remaining: 0,
+            retryAfterSeconds: Math.max(
+              1,
+              Math.ceil((oldest + windowMs - now) / 1000)
+            ),
+          },
+        };
+      }
+
+      const nextBucket: RateLimitBucket = {
+        key: safeId,
+        timestamps: [...existing, now],
+      };
+
+      return {
+        writes: [
+          {
+            update: {
+              name: this.docPath("rateLimits", safeId),
+              ...this.encodeDoc({ id: safeId, ...nextBucket }),
+            },
+          },
+        ],
+        result: {
+          allowed: true,
+          remaining: Math.max(0, maxRequests - nextBucket.timestamps.length),
+          retryAfterSeconds: 0,
+        },
+      };
+    });
   }
 }

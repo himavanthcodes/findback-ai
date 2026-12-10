@@ -40,6 +40,7 @@ export async function POST(
     const result = await orchestrateRetryAnalysis({
       reportId: id,
       actorId: user.id,
+      actorDemoWorkspaceId: user.demoWorkspaceId,
       storage,
     });
     return NextResponse.json({

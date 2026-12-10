@@ -1,60 +1,20 @@
 import type { StorageAdapter } from "../storage/types";
 import type {
   AgentEventRecord,
-  ClaimStatus,
   MatchRecord,
   NotificationRecord,
   NotificationType,
-  RecoveryStatus,
 } from "../types";
+import { isReportTransitionAllowed } from "../workflow-transitions";
 
-const ALLOWED_REPORT_TRANSITIONS: Record<RecoveryStatus, RecoveryStatus[]> = {
-  reported: ["potential_match", "cancelled"],
-  potential_match: [
-    "potential_match",
-    "verification_pending",
-    "rejected",
-    "cancelled",
-  ],
-  verification_pending: [
-    "verification_pending",
-    "claim_review",
-    "rejected",
-    "cancelled",
-  ],
-  claim_review: ["approved", "rejected", "cancelled"],
-  approved: ["recovered", "rejected", "cancelled"],
-  recovered: [], // Terminal state — prevents duplicate recovery
-  rejected: ["potential_match"],
-  cancelled: [],
-};
-
-const ALLOWED_CLAIM_TRANSITIONS: Record<ClaimStatus, ClaimStatus[]> = {
-  verification_pending: ["verification_pending", "claim_review", "cancelled"],
-  claim_review: ["approved", "rejected", "cancelled"],
-  approved: ["recovered", "rejected", "cancelled"],
-  recovered: [],
-  rejected: [],
-  cancelled: [],
-};
-
-export function isReportTransitionAllowed(
-  from: RecoveryStatus,
-  to: RecoveryStatus
-): boolean {
-  return ALLOWED_REPORT_TRANSITIONS[from]?.includes(to) ?? false;
-}
-
-export function isClaimTransitionAllowed(
-  from: ClaimStatus,
-  to: ClaimStatus
-): boolean {
-  return ALLOWED_CLAIM_TRANSITIONS[from]?.includes(to) ?? false;
-}
+export { isClaimTransitionAllowed, isReportTransitionAllowed } from "../workflow-transitions";
 
 export async function sendNotification(params: {
   storage: StorageAdapter;
   userId: string;
+  isDemo?: boolean;
+  demoWorkspaceId?: string;
+  dedupKey?: string;
   type: NotificationType;
   title: string;
   message: string;
@@ -64,8 +24,14 @@ export async function sendNotification(params: {
   relatedClaimId?: string;
 }): Promise<NotificationRecord> {
   const notif: NotificationRecord = {
-    id: `notif_${crypto.randomUUID()}`,
+    id: params.dedupKey
+      ? `notif_${params.dedupKey}`
+      : `notif_${crypto.randomUUID()}`,
     userId: params.userId,
+    ...(params.isDemo !== undefined ? { isDemo: params.isDemo } : {}),
+    ...(params.demoWorkspaceId
+      ? { demoWorkspaceId: params.demoWorkspaceId }
+      : {}),
     type: params.type,
     title: params.title,
     message: params.message,
@@ -116,6 +82,9 @@ export async function coordinateMatchesCreated(params: {
     await sendNotification({
       storage,
       userId: match.lostUserId,
+      isDemo: match.isDemo,
+      demoWorkspaceId: match.demoWorkspaceId,
+      dedupKey: `pm_${match.id}_${match.lostUserId}`,
       type: "potential_match",
       title: "Potential Match Identified",
       message: `AI detected a ${scorePct}% similarity match for your lost "${
@@ -128,6 +97,9 @@ export async function coordinateMatchesCreated(params: {
     await sendNotification({
       storage,
       userId: match.foundUserId,
+      isDemo: match.isDemo,
+      demoWorkspaceId: match.demoWorkspaceId,
+      dedupKey: `pm_${match.id}_${match.foundUserId}`,
       type: "potential_match",
       title: "Potential Match for Found Item",
       message: `Your found "${
@@ -140,9 +112,21 @@ export async function coordinateMatchesCreated(params: {
     notificationsSent += 2;
   }
 
+  const firstMatch = matches[0];
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
+    ...(firstMatch
+      ? {
+          isDemo: Boolean(firstMatch.isDemo),
+          ...(firstMatch.demoWorkspaceId
+            ? { demoWorkspaceId: firstMatch.demoWorkspaceId }
+            : {}),
+          participantIds: Array.from(
+            new Set(matches.flatMap((m) => [m.lostUserId, m.foundUserId]))
+          ),
+        }
+      : {}),
     agentName: "RecoveryCoordinatorAgent",
     action: "coordinate_potential_matches",
     status: matches.length > 0 ? "completed" : "skipped",

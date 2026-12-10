@@ -53,7 +53,7 @@ export default function HomePage() {
     setLoadingHealth(true);
     setHealthError(null);
     try {
-      const res = await fetch("/api/health", {
+      const res = await fetch("/api/health?includeStats=true", {
         cache: "no-store",
         signal: AbortSignal.timeout(8000),
       });
@@ -74,7 +74,7 @@ export default function HomePage() {
 
   useEffect(() => {
     let active = true;
-    fetch("/api/health", {
+    fetch("/api/health?includeStats=true", {
       cache: "no-store",
       signal: AbortSignal.timeout(8000),
     })

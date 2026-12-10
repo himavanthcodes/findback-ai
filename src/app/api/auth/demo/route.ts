@@ -3,14 +3,17 @@ import { z } from "zod";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import {
+  attachDemoWorkspaceCookie,
   attachSessionCookie,
   createSessionToken,
+  resolveOrCreateDemoWorkspaceId,
   toPublicUser,
 } from "@/lib/auth/session";
 import { ensureDemoUsersSeeded, getStorage } from "@/lib/storage";
 
 const demoSchema = z.object({
   email: z.string().trim().email(),
+  resetWorkspace: z.boolean().optional(),
 });
 
 export async function POST(req: Request) {
@@ -49,8 +52,12 @@ export async function POST(req: Request) {
     );
   }
 
-  const token = createSessionToken(user.id);
-  const res = NextResponse.json({ user: toPublicUser(user) });
+  const workspaceId = parsed.data.resetWorkspace
+    ? `ws_${crypto.randomUUID()}`
+    : await resolveOrCreateDemoWorkspaceId();
+  const token = createSessionToken(user.id, workspaceId);
+  const res = NextResponse.json({ user: toPublicUser(user, workspaceId) });
   attachSessionCookie(res, token, req);
+  attachDemoWorkspaceCookie(res, workspaceId, req);
   return res;
 }

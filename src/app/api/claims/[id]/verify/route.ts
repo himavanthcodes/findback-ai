@@ -6,6 +6,7 @@ import {
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { sanitizeClaimForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 import { submitVerificationAnswersSchema } from "@/lib/validation";
 
@@ -57,14 +58,12 @@ export async function POST(
     const { claim } = await orchestrateSubmitVerificationAnswers({
       claimId: id,
       claimantId: user.id,
+      actorDemoWorkspaceId: user.demoWorkspaceId,
       answers: parsed.data.answers,
       storage,
     });
     return NextResponse.json({
-      claim: {
-        ...claim,
-        handoverInstructions: null,
-      },
+      claim: sanitizeClaimForViewer(claim, user.id),
     });
   } catch (err) {
     if (err instanceof WorkflowError) {

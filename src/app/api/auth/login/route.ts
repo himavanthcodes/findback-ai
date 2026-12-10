@@ -3,8 +3,10 @@ import { verifySameOrigin } from "@/lib/auth/csrf";
 import { verifyPassword } from "@/lib/auth/password";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import {
+  attachDemoWorkspaceCookie,
   attachSessionCookie,
   createSessionToken,
+  resolveOrCreateDemoWorkspaceId,
   toPublicUser,
 } from "@/lib/auth/session";
 import { ensureDemoUsersSeeded, getStorage } from "@/lib/storage";
@@ -49,8 +51,14 @@ export async function POST(req: Request) {
     );
   }
 
-  const token = createSessionToken(user.id);
-  const res = NextResponse.json({ user: toPublicUser(user) });
+  const workspaceId = user.isDemo
+    ? await resolveOrCreateDemoWorkspaceId()
+    : undefined;
+  const token = createSessionToken(user.id, workspaceId);
+  const res = NextResponse.json({ user: toPublicUser(user, workspaceId) });
   attachSessionCookie(res, token, req);
+  if (workspaceId) {
+    attachDemoWorkspaceCookie(res, workspaceId, req);
+  }
   return res;
 }

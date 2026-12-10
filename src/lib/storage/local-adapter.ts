@@ -8,10 +8,26 @@ import type {
   MatchRecord,
   NotificationRecord,
   PersistedDatabase,
+  RecoveryStatus,
   ReportRecord,
   UserRecord,
+  VerificationAnswer,
+  VerificationEvaluation,
 } from "../types";
-import type { ReportFilter, StorageAdapter, StorageDiagnostics } from "./types";
+import {
+  isClaimTransitionAllowed,
+  isReportTransitionAllowed,
+  TERMINAL_REPORT_STATUSES,
+  validateSubmittedVerificationAnswers,
+  WorkflowTransactionError,
+} from "../workflow-transitions";
+import type {
+  AtomicClaimDecisionResult,
+  AtomicClaimReservationResult,
+  ReportFilter,
+  StorageAdapter,
+  StorageDiagnostics,
+} from "./types";
 
 const EMPTY_DB: PersistedDatabase = {
   users: [],
@@ -181,9 +197,20 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     if (filter?.status) {
       list = list.filter((r) => r.status === filter.status);
     }
+    if (filter?.demoWorkspaceId !== undefined) {
+      list = list.filter(
+        (r) => (r.demoWorkspaceId || "") === filter.demoWorkspaceId
+      );
+    }
+    if (filter?.includeArchived === false) {
+      list = list.filter((r) => !r.isArchived);
+    }
     list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    const offset = filter?.offset && filter.offset > 0 ? filter.offset : 0;
     if (filter?.limit && filter.limit > 0) {
-      list = list.slice(0, filter.limit);
+      list = list.slice(offset, offset + filter.limit);
+    } else if (offset > 0) {
+      list = list.slice(offset);
     }
     return list;
   }
@@ -307,8 +334,383 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
 
   async createClaim(claim: ClaimRecord): Promise<ClaimRecord> {
     return this.withWriteLock((db) => {
+      const dup = db.claims.find(
+        (c) => c.id === claim.id || c.matchId === claim.matchId
+      );
+      if (dup) return dup;
       db.claims.push(claim);
       return claim;
+    });
+  }
+
+  async createClaimAtomic(params: {
+    claim: ClaimRecord;
+    matchId: string;
+    lostReportId: string;
+    foundReportId: string;
+  }): Promise<{ created: boolean; claim: ClaimRecord }> {
+    return this.withWriteLock((db) => {
+      const existingByMatch = db.claims.find(
+        (c) => c.matchId === params.matchId
+      );
+      if (existingByMatch) {
+        return { created: false, claim: existingByMatch };
+      }
+
+      const foundIdx = db.reports.findIndex((r) => r.id === params.foundReportId);
+      const lostIdx = db.reports.findIndex((r) => r.id === params.lostReportId);
+      const matchIdx = db.matches.findIndex((m) => m.id === params.matchId);
+      if (foundIdx === -1 || lostIdx === -1 || matchIdx === -1) {
+        throw new WorkflowTransactionError("Match or related reports missing.", 404);
+      }
+
+      const foundReport = db.reports[foundIdx];
+      const lostReport = db.reports[lostIdx];
+      if (
+        foundReport.isArchived ||
+        TERMINAL_REPORT_STATUSES.has(foundReport.status) ||
+        lostReport.isArchived ||
+        TERMINAL_REPORT_STATUSES.has(lostReport.status)
+      ) {
+        throw new WorkflowTransactionError(
+          "This item already has an approved or closed claim and cannot accept new claims.",
+          409
+        );
+      }
+
+      const conflictingClaim = db.claims.find(
+        (c) =>
+          c.foundReportId === params.foundReportId &&
+          (c.status === "approved" || c.status === "recovered")
+      );
+      if (conflictingClaim) {
+        throw new WorkflowTransactionError(
+          "This item already has an approved or recovered claim.",
+          409
+        );
+      }
+
+      db.claims.push(params.claim);
+      if (isReportTransitionAllowed(lostReport.status, "verification_pending")) {
+        db.reports[lostIdx] = {
+          ...lostReport,
+          status: "verification_pending",
+          updatedAt: params.claim.createdAt,
+        };
+      }
+      if (isReportTransitionAllowed(foundReport.status, "verification_pending")) {
+        db.reports[foundIdx] = {
+          ...foundReport,
+          status: "verification_pending",
+          updatedAt: params.claim.createdAt,
+        };
+      }
+      db.matches[matchIdx] = {
+        ...db.matches[matchIdx],
+        status: "verification_pending",
+        updatedAt: params.claim.createdAt,
+      };
+      return { created: true, claim: params.claim };
+    });
+  }
+
+  async reserveVerificationAttemptAtomic(params: {
+    claimId: string;
+    claimantId: string;
+    actorDemoWorkspaceId?: string;
+    maxAttempts: number;
+    answers: VerificationAnswer[];
+  }): Promise<AtomicClaimReservationResult> {
+    return this.withWriteLock((db) => {
+      const idx = db.claims.findIndex((c) => c.id === params.claimId);
+      if (idx === -1) {
+        throw new WorkflowTransactionError("Claim record not found.", 404);
+      }
+      const claim = db.claims[idx];
+      if (claim.claimantId !== params.claimantId) {
+        throw new WorkflowTransactionError(
+          "Only the claimant may submit verification answers.",
+          403
+        );
+      }
+      if (
+        claim.isDemo &&
+        (claim.demoWorkspaceId || "") !== (params.actorDemoWorkspaceId || "")
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents accessing this claim.",
+          403
+        );
+      }
+      if (
+        claim.status !== "verification_pending" &&
+        claim.status !== "claim_review"
+      ) {
+        throw new WorkflowTransactionError(
+          `Verification is no longer open for claims in '${claim.status}' status.`,
+          409
+        );
+      }
+      const effectiveMax = Math.min(claim.maxAttempts, params.maxAttempts);
+      if (claim.attemptCount >= effectiveMax) {
+        throw new WorkflowTransactionError(
+          `Maximum verification attempts (${effectiveMax}) reached for this claim.`,
+          400
+        );
+      }
+
+      const validatedAnswers = validateSubmittedVerificationAnswers(
+        claim,
+        params.answers
+      );
+      const nextAttempt = claim.attemptCount + 1;
+      const now = new Date().toISOString();
+      const updated: ClaimRecord = {
+        ...claim,
+        answers: validatedAnswers,
+        attemptCount: nextAttempt,
+        updatedAt: now,
+      };
+      db.claims[idx] = updated;
+      return { claim: updated, attemptNumber: nextAttempt };
+    });
+  }
+
+  async finalizeVerificationEvaluationAtomic(params: {
+    claimId: string;
+    expectedAttemptCount: number;
+    evaluation: VerificationEvaluation;
+  }): Promise<ClaimRecord> {
+    return this.withWriteLock((db) => {
+      const idx = db.claims.findIndex((c) => c.id === params.claimId);
+      if (idx === -1) {
+        throw new WorkflowTransactionError("Claim record not found.", 404);
+      }
+      const claim = db.claims[idx];
+      const now = new Date().toISOString();
+      // Preserve existing status if another decision happened concurrently, otherwise advance to claim_review
+      const nextStatus =
+        claim.status === "verification_pending" || claim.status === "claim_review"
+          ? "claim_review"
+          : claim.status;
+
+      const updated: ClaimRecord = {
+        ...claim,
+        evaluation: params.evaluation,
+        status: nextStatus,
+        updatedAt: now,
+      };
+      db.claims[idx] = updated;
+
+      if (nextStatus === "claim_review") {
+        const mIdx = db.matches.findIndex((m) => m.id === claim.matchId);
+        if (mIdx !== -1 && db.matches[mIdx].status === "verification_pending") {
+          db.matches[mIdx] = {
+            ...db.matches[mIdx],
+            status: "claim_review",
+            updatedAt: now,
+          };
+        }
+        const lIdx = db.reports.findIndex((r) => r.id === claim.lostReportId);
+        if (lIdx !== -1 && isReportTransitionAllowed(db.reports[lIdx].status, "claim_review")) {
+          db.reports[lIdx] = {
+            ...db.reports[lIdx],
+            status: "claim_review",
+            updatedAt: now,
+          };
+        }
+        const fIdx = db.reports.findIndex((r) => r.id === claim.foundReportId);
+        if (fIdx !== -1 && isReportTransitionAllowed(db.reports[fIdx].status, "claim_review")) {
+          db.reports[fIdx] = {
+            ...db.reports[fIdx],
+            status: "claim_review",
+            updatedAt: now,
+          };
+        }
+      }
+      return updated;
+    });
+  }
+
+  async commitClaimDecisionAtomic(params: {
+    claimId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+    action: "approve" | "reject" | "recover" | "cancel";
+    decisionNote?: string;
+  }): Promise<AtomicClaimDecisionResult> {
+    return this.withWriteLock((db) => {
+      const cIdx = db.claims.findIndex((c) => c.id === params.claimId);
+      if (cIdx === -1) {
+        throw new WorkflowTransactionError("Claim record not found.", 404);
+      }
+      const claim = db.claims[cIdx];
+      if (
+        claim.isDemo &&
+        (claim.demoWorkspaceId || "") !== (params.actorDemoWorkspaceId || "")
+      ) {
+        throw new WorkflowTransactionError(
+          "Demo workspace isolation prevents acting on this claim.",
+          403
+        );
+      }
+
+      if (params.action === "cancel") {
+        if (
+          params.actorId !== claim.claimantId &&
+          params.actorId !== claim.finderId
+        ) {
+          throw new WorkflowTransactionError(
+            "Only claim participants can cancel a claim.",
+            403
+          );
+        }
+      } else if (params.actorId !== claim.finderId) {
+        throw new WorkflowTransactionError(
+          "Only the item finder may approve, reject, or confirm final recovery.",
+          403
+        );
+      }
+
+      const targetStatus =
+        params.action === "approve"
+          ? "approved"
+          : params.action === "reject"
+            ? "rejected"
+            : params.action === "recover"
+              ? "recovered"
+              : "cancelled";
+
+      if (!isClaimTransitionAllowed(claim.status, targetStatus)) {
+        throw new WorkflowTransactionError(
+          `Cannot transition claim from '${claim.status}' to '${targetStatus}'.`,
+          409
+        );
+      }
+
+      const mIdx = db.matches.findIndex((m) => m.id === claim.matchId);
+      const lIdx = db.reports.findIndex((r) => r.id === claim.lostReportId);
+      const fIdx = db.reports.findIndex((r) => r.id === claim.foundReportId);
+      const lostReport = lIdx !== -1 ? db.reports[lIdx] : null;
+      const foundReport = fIdx !== -1 ? db.reports[fIdx] : null;
+
+      if (params.action === "approve") {
+        if (
+          foundReport &&
+          (foundReport.status === "approved" || foundReport.status === "recovered")
+        ) {
+          throw new WorkflowTransactionError(
+            "Another claim for this found item has already been approved or recovered.",
+            409
+          );
+        }
+        if (
+          lostReport &&
+          (lostReport.status === "approved" || lostReport.status === "recovered")
+        ) {
+          throw new WorkflowTransactionError(
+            "This lost report already has an approved or recovered claim.",
+            409
+          );
+        }
+        const competing = db.claims.find(
+          (other) =>
+            other.id !== claim.id &&
+            (other.foundReportId === claim.foundReportId ||
+              other.lostReportId === claim.lostReportId) &&
+            (other.status === "approved" || other.status === "recovered")
+        );
+        if (competing) {
+          throw new WorkflowTransactionError(
+            "Another claimant already holds an approved claim for this item.",
+            409
+          );
+        }
+      }
+
+      const now = new Date().toISOString();
+      const handoverInstructions =
+        targetStatus === "approved" || targetStatus === "recovered"
+          ? foundReport?.handoverInstructions || claim.handoverInstructions
+          : null;
+
+      const updatedClaim: ClaimRecord = {
+        ...claim,
+        status: targetStatus,
+        decisionNote: params.decisionNote ?? claim.decisionNote,
+        handoverInstructions,
+        updatedAt: now,
+      };
+      db.claims[cIdx] = updatedClaim;
+
+      let updatedMatch: MatchRecord | null = null;
+      if (mIdx !== -1) {
+        updatedMatch = {
+          ...db.matches[mIdx],
+          status: targetStatus,
+          updatedAt: now,
+        };
+        db.matches[mIdx] = updatedMatch;
+      }
+
+      let updatedLost = lostReport;
+      let updatedFound = foundReport;
+      let reopenedLostStatus: RecoveryStatus | undefined;
+      let reopenedFoundStatus: RecoveryStatus | undefined;
+
+      if (targetStatus === "approved" || targetStatus === "recovered") {
+        if (lIdx !== -1 && isReportTransitionAllowed(db.reports[lIdx].status, targetStatus)) {
+          updatedLost = { ...db.reports[lIdx], status: targetStatus, updatedAt: now };
+          db.reports[lIdx] = updatedLost;
+        }
+        if (fIdx !== -1 && isReportTransitionAllowed(db.reports[fIdx].status, targetStatus)) {
+          updatedFound = { ...db.reports[fIdx], status: targetStatus, updatedAt: now };
+          db.reports[fIdx] = updatedFound;
+        }
+      } else {
+        // Claim rejected or cancelled -> reopen eligible reports to potential_match or reported so future matching continues
+        const hasOpenMatch = (repId: string) =>
+          db.matches.some(
+            (m) =>
+              (m.lostReportId === repId || m.foundReportId === repId) &&
+              m.id !== claim.matchId &&
+              m.status !== "rejected" &&
+              m.status !== "cancelled" &&
+              m.status !== "dismissed"
+          );
+
+        if (lIdx !== -1 && !db.reports[lIdx].isArchived && db.reports[lIdx].status !== "recovered") {
+          reopenedLostStatus = hasOpenMatch(db.reports[lIdx].id)
+            ? "potential_match"
+            : "reported";
+          updatedLost = {
+            ...db.reports[lIdx],
+            status: reopenedLostStatus,
+            updatedAt: now,
+          };
+          db.reports[lIdx] = updatedLost;
+        }
+        if (fIdx !== -1 && !db.reports[fIdx].isArchived && db.reports[fIdx].status !== "recovered") {
+          reopenedFoundStatus = hasOpenMatch(db.reports[fIdx].id)
+            ? "potential_match"
+            : "reported";
+          updatedFound = {
+            ...db.reports[fIdx],
+            status: reopenedFoundStatus,
+            updatedAt: now,
+          };
+          db.reports[fIdx] = updatedFound;
+        }
+      }
+
+      return {
+        claim: updatedClaim,
+        match: updatedMatch,
+        lostReport: updatedLost,
+        foundReport: updatedFound,
+        reopenedLostStatus,
+        reopenedFoundStatus,
+      };
     });
   }
 
@@ -339,6 +741,11 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     return db.claims.find((c) => c.matchId === matchId) ?? null;
   }
 
+  async listClaimsByFoundReportId(foundReportId: string): Promise<ClaimRecord[]> {
+    const db = this.readDb();
+    return db.claims.filter((c) => c.foundReportId === foundReportId);
+  }
+
   async listClaimsForUser(userId: string): Promise<ClaimRecord[]> {
     const db = this.readDb();
     return db.claims
@@ -350,8 +757,20 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     notification: NotificationRecord
   ): Promise<NotificationRecord> {
     return this.withWriteLock((db) => {
+      const dup = db.notifications.find((n) => n.id === notification.id);
+      if (dup) return dup;
       db.notifications.push(notification);
       return notification;
+    });
+  }
+
+  async deleteNotificationsByReportId(reportId: string): Promise<number> {
+    return this.withWriteLock((db) => {
+      const before = db.notifications.length;
+      db.notifications = db.notifications.filter(
+        (n) => n.relatedReportId !== reportId
+      );
+      return before - db.notifications.length;
     });
   }
 
@@ -360,6 +779,21 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     return db.notifications
       .filter((n) => n.userId === userId)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  async countUnreadNotifications(
+    userId: string,
+    isDemo = false,
+    demoWorkspaceId?: string
+  ): Promise<number> {
+    const db = this.readDb();
+    return db.notifications.filter((n) => {
+      if (n.userId !== userId || n.read) return false;
+      if (isDemo) {
+        return (n.demoWorkspaceId || "") === (demoWorkspaceId || "");
+      }
+      return !n.isDemo;
+    }).length;
   }
 
   async markNotificationRead(

@@ -5,6 +5,7 @@ import {
 } from "@/lib/agents/coordinator";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { getAuthenticatedUser } from "@/lib/auth/session";
+import { sanitizeClaimForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 import { claimDecisionSchema } from "@/lib/validation";
 
@@ -44,11 +45,12 @@ export async function POST(
     const { claim } = await orchestrateClaimDecision({
       claimId: id,
       actorId: user.id,
+      actorDemoWorkspaceId: user.demoWorkspaceId,
       action: parsed.data.action,
       decisionNote: parsed.data.decisionNote,
       storage,
     });
-    return NextResponse.json({ claim });
+    return NextResponse.json({ claim: sanitizeClaimForViewer(claim, user.id) });
   } catch (err) {
     if (err instanceof WorkflowError) {
       return NextResponse.json(

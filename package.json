@@ -2,6 +2,10 @@
   "name": "findback-ai",
   "version": "0.1.0",
   "private": true,
+  "packageManager": "pnpm@12.9.1",
+  "engines": {
+    "node": ">=20"
+  },
   "description": "FindBack AI — AI-powered Lost & Found platform with multimodal matching, ownership verification, and multi-agent recovery.",
   "scripts": {
     "dev": "next dev -p 8080",

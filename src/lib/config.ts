@@ -79,6 +79,8 @@ export const ALLOWED_IMAGE_MIME_TYPES = [
 
 export const MAX_IMAGE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB upload limit before compression
 export const MAX_STORED_IMAGE_BYTES = 680 * 1024; // 680 KB raw (~907 KB base64) to stay safely under Firestore 1 MiB doc limit
+export const AGENT_PIPELINE_DEADLINE_MS = 20_000; // Fits safely under Vercel Hobby 30s maxDuration with DB write headroom
+export const MAX_AI_VISUAL_COMPARISONS_PER_RUN = 2;
 
 export const CATEGORY_LABELS: Record<string, string> = {
   electronics: "Electronics",

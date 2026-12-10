@@ -1,6 +1,7 @@
 import { areCategoriesCompatible } from "../ai/deterministic";
 import type { GeminiProvider } from "../ai/gemini";
-import { getAppConfig } from "../config";
+import { getAppConfig, MAX_AI_VISUAL_COMPARISONS_PER_RUN } from "../config";
+import { sameDemoCohort } from "../sanitize";
 import type { StorageAdapter } from "../storage/types";
 import type {
   AgentEventRecord,
@@ -13,15 +14,24 @@ import { computeMatchScore } from "./scoring";
 export interface MatchDetectiveOutput {
   createdMatches: MatchRecord[];
   updatedMatches: MatchRecord[];
+  dismissedMatches: MatchRecord[];
   evaluatedCandidates: number;
   event: AgentEventRecord;
 }
 
+const IMMUTABLE_MATCH_STATUSES = new Set(["approved", "recovered"]);
+const INELIGIBLE_REPORT_STATUSES = new Set([
+  "approved",
+  "recovered",
+  "cancelled",
+  "rejected",
+]);
+
 /**
  * Agent 2 — Match Detective Agent
- * Pre-filters compatible opposite-type candidates before invoking Gemini image comparison,
- * calculates explainable scores, recalculates existing matches on reanalysis,
- * and prevents duplicate match records.
+ * Pre-filters and ranks compatible opposite-type candidates before invoking Gemini image comparison,
+ * calculates explainable scores, dismisses stale matches below threshold, enforces demo isolation,
+ * respects shared request deadline budgets, and prevents duplicate match records.
  */
 export async function runMatchDetectiveAgent(params: {
   sourceReport: ReportRecord;
@@ -29,6 +39,7 @@ export async function runMatchDetectiveAgent(params: {
   gemini: GeminiProvider;
   workflowId: string;
   recalculateExisting?: boolean;
+  deadlineAt?: number;
 }): Promise<MatchDetectiveOutput> {
   const start = Date.now();
   const {
@@ -37,40 +48,111 @@ export async function runMatchDetectiveAgent(params: {
     gemini,
     workflowId,
     recalculateExisting = false,
+    deadlineAt,
   } = params;
   const cfg = getAppConfig();
 
+  const eventMeta = {
+    isDemo: Boolean(sourceReport.isDemo),
+    ...(sourceReport.demoWorkspaceId
+      ? { demoWorkspaceId: sourceReport.demoWorkspaceId }
+      : {}),
+    participantIds: [sourceReport.userId],
+  };
+
+  if (
+    sourceReport.isArchived ||
+    INELIGIBLE_REPORT_STATUSES.has(sourceReport.status)
+  ) {
+    const event: AgentEventRecord = {
+      id: `evt_${crypto.randomUUID()}`,
+      workflowId,
+      ...eventMeta,
+      agentName: "MatchDetectiveAgent",
+      action: "skip_ineligible_report",
+      status: "skipped",
+      summary: `Skipped candidate matching for "${sourceReport.itemName}" because its status (${sourceReport.status}) is closed or terminal.`,
+      relatedReportId: sourceReport.id,
+      durationMs: Date.now() - start,
+      createdAt: new Date().toISOString(),
+    };
+    await storage.recordAgentEvent(event);
+    return {
+      createdMatches: [],
+      updatedMatches: [],
+      dismissedMatches: [],
+      evaluatedCandidates: 0,
+      event,
+    };
+  }
+
   const oppositeType = sourceReport.type === "lost" ? "found" : "lost";
-  const allCandidates = await storage.listReports({ type: oppositeType });
+  const allCandidates = await storage.listReports({
+    type: oppositeType,
+    includeArchived: false,
+    ...(sourceReport.isDemo && sourceReport.demoWorkspaceId
+      ? { demoWorkspaceId: sourceReport.demoWorkspaceId }
+      : {}),
+    limit: 200,
+  });
 
   // Filter incompatible, archived, demo-mismatched, or inactive candidates before any expensive AI request
-  const eligibleCandidates = allCandidates.filter((candidate) => {
+  const compatible = allCandidates.filter((candidate) => {
     if (candidate.userId === sourceReport.userId) return false;
-    if (Boolean(candidate.isDemo) !== Boolean(sourceReport.isDemo)) return false;
-    if (candidate.isArchived || sourceReport.isArchived) return false;
     if (
-      candidate.status === "recovered" ||
-      candidate.status === "cancelled" ||
-      candidate.status === "rejected"
+      !sameDemoCohort(
+        {
+          isDemo: sourceReport.isDemo,
+          demoWorkspaceId: sourceReport.demoWorkspaceId,
+        },
+        {
+          isDemo: candidate.isDemo,
+          demoWorkspaceId: candidate.demoWorkspaceId,
+        }
+      )
     ) {
+      return false;
+    }
+    if (candidate.isArchived || INELIGIBLE_REPORT_STATUSES.has(candidate.status)) {
       return false;
     }
     return areCategoriesCompatible(sourceReport.category, candidate.category);
   });
 
+  // Prioritize strongest candidates by preliminary deterministic score
+  const rankedCandidates = compatible
+    .map((candidate) => {
+      const lostReport = sourceReport.type === "lost" ? sourceReport : candidate;
+      const foundReport =
+        sourceReport.type === "found" ? sourceReport : candidate;
+      const prelim = computeMatchScore({
+        lostReport,
+        foundReport,
+        imageSimilarity: null,
+      });
+      return { candidate, lostReport, foundReport, prelim };
+    })
+    .sort((a, b) => b.prelim.overallScore - a.prelim.overallScore)
+    .slice(0, 25);
+
   const createdMatches: MatchRecord[] = [];
   const updatedMatches: MatchRecord[] = [];
+  const dismissedMatches: MatchRecord[] = [];
+  const processedMatchIds = new Set<string>();
   let aiVisualComparisons = 0;
 
-  for (const candidate of eligibleCandidates) {
-    const lostReport = sourceReport.type === "lost" ? sourceReport : candidate;
-    const foundReport =
-      sourceReport.type === "found" ? sourceReport : candidate;
-
+  for (const { lostReport, foundReport, prelim } of rankedCandidates) {
     const existing = await storage.findMatchByReports(
       lostReport.id,
       foundReport.id
     );
+    if (existing) {
+      processedMatchIds.add(existing.id);
+    }
+
+    if (existing && IMMUTABLE_MATCH_STATUSES.has(existing.status)) {
+      continue;
+    }
 
     const shouldRecalculate =
       Boolean(existing) &&
@@ -83,13 +165,6 @@ export async function runMatchDetectiveAgent(params: {
       continue;
     }
 
-    // Preliminary deterministic screen before invoking expensive multimodal Gemini pair comparison
-    const prelim = computeMatchScore({
-      lostReport,
-      foundReport,
-      imageSimilarity: null,
-    });
-
     let imageSimilarity: number | null = null;
     let imageRationale: string | undefined;
     let aiVisualComparisonUsed = false;
@@ -98,6 +173,9 @@ export async function runMatchDetectiveAgent(params: {
       "At least one report does not include an uploaded photo.";
 
     const bothHaveImages = Boolean(lostReport.imageId && foundReport.imageId);
+    const hasDeadlineHeadroom =
+      !deadlineAt || Date.now() < deadlineAt - 2500;
+
     if (bothHaveImages) {
       if (!gemini.isConfigured()) {
         imageComparisonStatus = "ai_unavailable";
@@ -107,7 +185,11 @@ export async function runMatchDetectiveAgent(params: {
         imageComparisonStatus = "skipped_low_text";
         imageComparisonNote =
           "Both reports have photos, but text/location/time pre-filter fell below comparison threshold.";
-      } else if (aiVisualComparisons >= 3) {
+      } else if (!hasDeadlineHeadroom) {
+        imageComparisonStatus = "ai_unavailable";
+        imageComparisonNote =
+          "Skipped visual comparison to preserve serverless request deadline budget; retry analysis if needed.";
+      } else if (aiVisualComparisons >= MAX_AI_VISUAL_COMPARISONS_PER_RUN) {
         imageComparisonStatus = "ai_unavailable";
         imageComparisonNote =
           "Skipped image comparison due to per-submission visual call budget.";
@@ -126,6 +208,7 @@ export async function runMatchDetectiveAgent(params: {
               foundImageMimeType: foundImg.mimeType,
               lostItemName: lostReport.itemName,
               foundItemName: foundReport.itemName,
+              deadlineAt,
             });
             imageSimilarity = visual.similarityScore;
             imageRationale = visual.rationale;
@@ -153,31 +236,46 @@ export async function runMatchDetectiveAgent(params: {
     });
 
     if (existing) {
+      const belowThreshold = finalScore.overallScore < cfg.matchThreshold;
       const updated = await storage.updateMatch(existing.id, {
         overallScore: finalScore.overallScore,
         factorScores: finalScore.factorScores,
         weightsUsed: finalScore.weightsUsed,
-        explanation: finalScore.explanation,
+        explanation: belowThreshold
+          ? `${finalScore.explanation} (Dismissed after edit/recalculation because score dropped below ${(cfg.matchThreshold * 100).toFixed(0)}% threshold.)`
+          : finalScore.explanation,
         aiVisualComparisonUsed,
         imageComparisonStatus,
         imageComparisonNote,
         disclaimer: finalScore.disclaimer,
+        ...(belowThreshold
+          ? { status: "dismissed" }
+          : existing.status === "dismissed"
+            ? { status: "potential_match" }
+            : {}),
       });
       if (updated) {
         updatedMatches.push(updated);
+        if (updated.status === "dismissed") {
+          dismissedMatches.push(updated);
+        }
       }
       continue;
     }
 
     if (finalScore.overallScore >= cfg.matchThreshold) {
       const now = new Date().toISOString();
+      const canonicalMatchId = `match_${lostReport.id}__${foundReport.id}`;
       const matchRecord: MatchRecord = {
-        id: `match_${crypto.randomUUID()}`,
+        id: canonicalMatchId,
         lostReportId: lostReport.id,
         foundReportId: foundReport.id,
         lostUserId: lostReport.userId,
         foundUserId: foundReport.userId,
         isDemo: Boolean(lostReport.isDemo || foundReport.isDemo),
+        ...(sourceReport.demoWorkspaceId
+          ? { demoWorkspaceId: sourceReport.demoWorkspaceId }
+          : {}),
         overallScore: finalScore.overallScore,
         factorScores: finalScore.factorScores,
         weightsUsed: finalScore.weightsUsed,
@@ -195,17 +293,72 @@ export async function runMatchDetectiveAgent(params: {
     }
   }
 
+  // Reconcile any existing unvisited matches (e.g. categories became incompatible after edit)
+  if (recalculateExisting) {
+    const existingMatches = await storage.listMatchesByReportId(sourceReport.id);
+    for (const existing of existingMatches) {
+      if (
+        processedMatchIds.has(existing.id) ||
+        IMMUTABLE_MATCH_STATUSES.has(existing.status) ||
+        existing.status === "dismissed" ||
+        existing.status === "rejected" ||
+        existing.status === "cancelled"
+      ) {
+        continue;
+      }
+
+      const otherId =
+        existing.lostReportId === sourceReport.id
+          ? existing.foundReportId
+          : existing.lostReportId;
+      const otherReport = await storage.getReportById(otherId);
+      const stillCompatible =
+        otherReport &&
+        !otherReport.isArchived &&
+        !INELIGIBLE_REPORT_STATUSES.has(otherReport.status) &&
+        areCategoriesCompatible(sourceReport.category, otherReport.category);
+
+      if (!stillCompatible) {
+        const dismissed = await storage.updateMatch(existing.id, {
+          status: "dismissed",
+          explanation:
+            "Match dismissed because the items are no longer compatible after report updates.",
+        });
+        if (dismissed) {
+          updatedMatches.push(dismissed);
+          dismissedMatches.push(dismissed);
+        }
+      }
+    }
+  }
+
+  // Reconcile report status if all matches became dismissed while report was "potential_match"
+  if (dismissedMatches.length > 0 && sourceReport.status === "potential_match") {
+    const remainingMatches = await storage.listMatchesByReportId(sourceReport.id);
+    const hasActive = remainingMatches.some(
+      (m) =>
+        m.status !== "dismissed" &&
+        m.status !== "rejected" &&
+        m.status !== "cancelled"
+    );
+    if (!hasActive) {
+      await storage.updateReport(sourceReport.id, { status: "reported" });
+    }
+  }
+
   const event: AgentEventRecord = {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
+    ...eventMeta,
     agentName: "MatchDetectiveAgent",
     action: recalculateExisting ? "recalculate_matches" : "candidate_matching",
     status: "completed",
-    summary: `Evaluated ${eligibleCandidates.length} compatible ${oppositeType} candidate(s) for "${sourceReport.itemName}"; created ${createdMatches.length} new match(es), updated ${updatedMatches.length} existing match(es).`,
+    summary: `Evaluated ${rankedCandidates.length} compatible ${oppositeType} candidate(s) for "${sourceReport.itemName}"; created ${createdMatches.length} new match(es), updated ${updatedMatches.length} (${dismissedMatches.length} dismissed).`,
     details: {
-      evaluatedCandidates: eligibleCandidates.length,
+      evaluatedCandidates: rankedCandidates.length,
       createdMatches: createdMatches.length,
       updatedMatches: updatedMatches.length,
+      dismissedMatches: dismissedMatches.length,
       aiVisualComparisons,
       threshold: cfg.matchThreshold,
     },
@@ -218,7 +371,8 @@ export async function runMatchDetectiveAgent(params: {
   return {
     createdMatches,
     updatedMatches,
-    evaluatedCandidates: eligibleCandidates.length,
+    dismissedMatches,
+    evaluatedCandidates: rankedCandidates.length,
     event,
   };
 }

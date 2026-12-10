@@ -40,6 +40,7 @@ export interface UserRecord {
   passwordHash: string;
   passwordSalt: string;
   isDemo?: boolean;
+  demoWorkspaceId?: string;
   createdAt: string;
 }
 
@@ -49,6 +50,7 @@ export interface PublicUser {
   name: string;
   campusRole: "student" | "staff" | "admin";
   isDemo?: boolean;
+  demoWorkspaceId?: string;
 }
 
 export interface ItemAttributes {
@@ -69,6 +71,8 @@ export interface ImageRecord {
   id: string;
   ownerId: string;
   reportId: string;
+  isDemo?: boolean;
+  demoWorkspaceId?: string;
   mimeType: string;
   sizeBytes: number;
   dataBase64: string;
@@ -80,6 +84,7 @@ export interface ReportRecord {
   id: string;
   userId: string;
   isDemo?: boolean;
+  demoWorkspaceId?: string;
   isArchived?: boolean;
   type: ReportType;
   itemName: string;
@@ -95,6 +100,8 @@ export interface ReportRecord {
   /** Safe campus pickup/handover instructions shown only after approval */
   handoverInstructions: string;
   isSensitiveDocument: boolean;
+  /** Explicit user-selected sensitivity choice that AI cannot auto-downgrade */
+  userMarkedSensitive?: boolean;
   imageId: string | null;
   imageMimeType: string | null;
   extractedAttributes: ItemAttributes | null;
@@ -109,6 +116,7 @@ export interface SanitizedReport {
   id: string;
   userId: string;
   isDemo?: boolean;
+  demoWorkspaceId?: string;
   isArchived?: boolean;
   type: ReportType;
   itemName: string;
@@ -124,6 +132,7 @@ export interface SanitizedReport {
   /** Redacted unless requester is owner or approved claimant */
   handoverInstructions?: string;
   isSensitiveDocument: boolean;
+  userMarkedSensitive?: boolean;
   hasImage: boolean;
   imageUrl: string | null;
   imageRestricted: boolean;
@@ -178,6 +187,7 @@ export interface MatchRecord {
   lostUserId: string;
   foundUserId: string;
   isDemo?: boolean;
+  demoWorkspaceId?: string;
   overallScore: number;
   factorScores: MatchFactorScores;
   weightsUsed: MatchWeights;
@@ -229,6 +239,29 @@ export interface ClaimRecord {
   foundReportId: string;
   claimantId: string;
   finderId: string;
+  isDemo?: boolean;
+  demoWorkspaceId?: string;
+  questions: VerificationQuestion[];
+  answers: VerificationAnswer[];
+  attemptCount: number;
+  maxAttempts: number;
+  evaluation: VerificationEvaluation | null;
+  status: ClaimStatus;
+  decisionNote: string | null;
+  handoverInstructions: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SanitizedClaim {
+  id: string;
+  matchId: string;
+  lostReportId: string;
+  foundReportId: string;
+  claimantId: string;
+  finderId: string;
+  isDemo?: boolean;
+  demoWorkspaceId?: string;
   questions: VerificationQuestion[];
   answers: VerificationAnswer[];
   attemptCount: number;
@@ -252,6 +285,8 @@ export type NotificationType =
 export interface NotificationRecord {
   id: string;
   userId: string;
+  isDemo?: boolean;
+  demoWorkspaceId?: string;
   type: NotificationType;
   title: string;
   message: string;
@@ -266,6 +301,9 @@ export interface NotificationRecord {
 export interface AgentEventRecord {
   id: string;
   workflowId: string;
+  isDemo?: boolean;
+  demoWorkspaceId?: string;
+  participantIds?: string[];
   agentName: AgentName;
   action: string;
   status: "completed" | "degraded" | "failed" | "skipped";

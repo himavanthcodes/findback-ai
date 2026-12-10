@@ -7,10 +7,12 @@ import type { StorageAdapter } from "../storage/types";
 import type { PublicUser, UserRecord } from "../types";
 
 export const SESSION_COOKIE_NAME = "findback_session";
+export const DEMO_WORKSPACE_COOKIE_NAME = "findback_demo_ws";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 interface SessionPayload {
   uid: string;
+  dws?: string;
   exp: number;
 }
 
@@ -31,9 +33,13 @@ function signPayload(encodedPayload: string): string {
     .digest("base64url");
 }
 
-export function createSessionToken(userId: string): string {
+export function createSessionToken(
+  userId: string,
+  demoWorkspaceId?: string
+): string {
   const payload: SessionPayload = {
     uid: userId,
+    ...(demoWorkspaceId ? { dws: demoWorkspaceId } : {}),
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS,
   };
   const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString(
@@ -68,14 +74,69 @@ export function verifySessionToken(token: string): SessionPayload | null {
   }
 }
 
-export function toPublicUser(user: UserRecord): PublicUser {
+export function toPublicUser(
+  user: UserRecord,
+  demoWorkspaceId?: string
+): PublicUser {
+  const isDemo = Boolean(user.isDemo);
   return {
     id: user.id,
     email: user.email,
     name: user.name,
     campusRole: user.campusRole,
-    isDemo: Boolean(user.isDemo),
+    isDemo,
+    ...(isDemo && (demoWorkspaceId || user.demoWorkspaceId)
+      ? { demoWorkspaceId: demoWorkspaceId || user.demoWorkspaceId }
+      : {}),
   };
+}
+
+export function createSignedDemoWorkspaceCookieValue(workspaceId: string): string {
+  return `${workspaceId}.${signPayload(workspaceId)}`;
+}
+
+export function verifySignedDemoWorkspaceCookieValue(raw?: string): string | null {
+  if (!raw) return null;
+  const parts = raw.split(".");
+  if (parts.length !== 2) return null;
+  const [wsId, sig] = parts;
+  if (!wsId || !wsId.startsWith("ws_")) return null;
+  try {
+    const expected = signPayload(wsId);
+    const sigBuf = Buffer.from(sig);
+    const expBuf = Buffer.from(expected);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null;
+    }
+    return wsId;
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveOrCreateDemoWorkspaceId(): Promise<string> {
+  const cookieStore = await cookies();
+  const existingRaw = cookieStore.get(DEMO_WORKSPACE_COOKIE_NAME)?.value;
+  const verified = verifySignedDemoWorkspaceCookieValue(existingRaw);
+  return verified ?? `ws_${crypto.randomUUID()}`;
+}
+
+export function attachDemoWorkspaceCookie(
+  res: NextResponse,
+  workspaceId: string,
+  req?: Request
+): void {
+  res.cookies.set(
+    DEMO_WORKSPACE_COOKIE_NAME,
+    createSignedDemoWorkspaceCookieValue(workspaceId),
+    {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: shouldUseSecureCookie(req),
+      path: "/",
+      maxAge: SESSION_TTL_SECONDS,
+    }
+  );
 }
 
 function shouldUseSecureCookie(req?: Request): boolean {
@@ -128,5 +189,11 @@ export async function getAuthenticatedUser(
   if (!payload) return null;
   const user = await storage.findUserById(payload.uid);
   if (!user) return null;
+  if (user.isDemo) {
+    const cookieWs = verifySignedDemoWorkspaceCookieValue(
+      cookieStore.get(DEMO_WORKSPACE_COOKIE_NAME)?.value
+    );
+    return toPublicUser(user, payload.dws || cookieWs || undefined);
+  }
   return toPublicUser(user);
 }

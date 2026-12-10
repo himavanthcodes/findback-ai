@@ -9,6 +9,8 @@ import type {
   ReportRecord,
   ReportType,
   UserRecord,
+  VerificationAnswer,
+  VerificationEvaluation,
 } from "../types";
 
 export interface ReportFilter {
@@ -16,7 +18,24 @@ export interface ReportFilter {
   type?: ReportType;
   category?: ItemCategory;
   status?: RecoveryStatus;
+  demoWorkspaceId?: string;
+  includeArchived?: boolean;
+  offset?: number;
   limit?: number;
+}
+
+export interface AtomicClaimReservationResult {
+  claim: ClaimRecord;
+  attemptNumber: number;
+}
+
+export interface AtomicClaimDecisionResult {
+  claim: ClaimRecord;
+  match: MatchRecord | null;
+  lostReport: ReportRecord | null;
+  foundReport: ReportRecord | null;
+  reopenedLostStatus?: RecoveryStatus;
+  reopenedFoundStatus?: RecoveryStatus;
 }
 
 export interface StorageDiagnostics {
@@ -74,19 +93,51 @@ export interface StorageAdapter {
 
   // Claims
   createClaim(claim: ClaimRecord): Promise<ClaimRecord>;
+  createClaimAtomic(params: {
+    claim: ClaimRecord;
+    matchId: string;
+    lostReportId: string;
+    foundReportId: string;
+  }): Promise<{ created: boolean; claim: ClaimRecord }>;
+  reserveVerificationAttemptAtomic(params: {
+    claimId: string;
+    claimantId: string;
+    actorDemoWorkspaceId?: string;
+    maxAttempts: number;
+    answers: VerificationAnswer[];
+  }): Promise<AtomicClaimReservationResult>;
+  finalizeVerificationEvaluationAtomic(params: {
+    claimId: string;
+    expectedAttemptCount: number;
+    evaluation: VerificationEvaluation;
+  }): Promise<ClaimRecord>;
+  commitClaimDecisionAtomic(params: {
+    claimId: string;
+    actorId: string;
+    actorDemoWorkspaceId?: string;
+    action: "approve" | "reject" | "recover" | "cancel";
+    decisionNote?: string;
+  }): Promise<AtomicClaimDecisionResult>;
   updateClaim(
     id: string,
     patch: Partial<ClaimRecord>
   ): Promise<ClaimRecord | null>;
   getClaimById(id: string): Promise<ClaimRecord | null>;
   getClaimByMatchId(matchId: string): Promise<ClaimRecord | null>;
+  listClaimsByFoundReportId(foundReportId: string): Promise<ClaimRecord[]>;
   listClaimsForUser(userId: string): Promise<ClaimRecord[]>;
 
   // Notifications
   createNotification(
     notification: NotificationRecord
   ): Promise<NotificationRecord>;
+  deleteNotificationsByReportId(reportId: string): Promise<number>;
   listNotificationsForUser(userId: string): Promise<NotificationRecord[]>;
+  countUnreadNotifications(
+    userId: string,
+    isDemo?: boolean,
+    demoWorkspaceId?: string
+  ): Promise<number>;
   markNotificationRead(
     id: string,
     userId: string
@@ -96,4 +147,11 @@ export interface StorageAdapter {
   // Agent Activity Events
   recordAgentEvent(event: AgentEventRecord): Promise<AgentEventRecord>;
   listAgentEvents(limit?: number): Promise<AgentEventRecord[]>;
+
+  // Serverless-safe rate limit check (best-effort persistent for critical quota routes)
+  consumeRateLimit?(
+    key: string,
+    maxRequests: number,
+    windowMs: number
+  ): Promise<{ allowed: boolean; remaining: number; retryAfterSeconds: number }>;
 }

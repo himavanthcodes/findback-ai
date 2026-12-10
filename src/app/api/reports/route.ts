@@ -4,7 +4,7 @@ import { optimizeImageForStorage } from "@/lib/ai/image-optimizer";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import { getAuthenticatedUser } from "@/lib/auth/session";
-import { sanitizeReportForViewer } from "@/lib/sanitize";
+import { sameDemoCohort, sanitizeReportForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 import type { ImageRecord, ReportRecord } from "@/lib/types";
 import {
@@ -34,11 +34,17 @@ export async function GET(req: Request) {
         { status: 401 }
       );
     }
-    const reports = await storage.listReports({
+    const allReports = await storage.listReports({
       userId: user.id,
       type: typeParam === "lost" || typeParam === "found" ? typeParam : undefined,
       limit,
     });
+    const reports = allReports.filter((r) =>
+      sameDemoCohort(
+        { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
+        { isDemo: r.isDemo, demoWorkspaceId: r.demoWorkspaceId }
+      )
+    );
     return NextResponse.json({
       reports: reports.map((r) =>
         sanitizeReportForViewer(r, { viewerId: user.id })
@@ -46,14 +52,18 @@ export async function GET(req: Request) {
     });
   }
 
-  // Public sanitized feed strictly isolates demo vs real records
+  // Public sanitized feed strictly isolates demo vs real records & demo workspaces
   const reports = await storage.listReports({
     type: typeParam === "lost" || typeParam === "found" ? typeParam : undefined,
     limit,
   });
-  const viewerIsDemo = Boolean(user?.isDemo);
   const filtered = reports.filter(
-    (r) => !r.isArchived && Boolean(r.isDemo) === viewerIsDemo
+    (r) =>
+      !r.isArchived &&
+      sameDemoCohort(
+        { isDemo: user?.isDemo ?? false, demoWorkspaceId: user?.demoWorkspaceId },
+        { isDemo: r.isDemo, demoWorkspaceId: r.demoWorkspaceId }
+      )
   );
 
   return NextResponse.json({
@@ -121,11 +131,10 @@ export async function POST(req: Request) {
   const reportId = `rep_${crypto.randomUUID()}`;
   const now = new Date().toISOString();
 
+  const userMarkedSensitive =
+    data.type === "found" ? Boolean(data.isSensitiveDocument) : false;
   const isSensitiveDocument =
-    data.type === "found"
-      ? Boolean(data.isSensitiveDocument) ||
-        data.category === "id_cards_documents"
-      : data.category === "id_cards_documents";
+    userMarkedSensitive || data.category === "id_cards_documents";
 
   let imageId: string | null = null;
   let imageMimeType: string | null = null;
@@ -157,6 +166,8 @@ export async function POST(req: Request) {
         id: imageId,
         ownerId: user.id,
         reportId,
+        isDemo: Boolean(user.isDemo),
+        ...(user.demoWorkspaceId ? { demoWorkspaceId: user.demoWorkspaceId } : {}),
         mimeType: optimized.mimeType,
         sizeBytes: optimized.optimizedBytes,
         dataBase64: optimized.dataBase64,
@@ -181,6 +192,7 @@ export async function POST(req: Request) {
     id: reportId,
     userId: user.id,
     isDemo: Boolean(user.isDemo),
+    ...(user.demoWorkspaceId ? { demoWorkspaceId: user.demoWorkspaceId } : {}),
     isArchived: false,
     type: data.type,
     itemName: data.itemName,
@@ -195,6 +207,7 @@ export async function POST(req: Request) {
       data.type === "found" ? data.privateCharacteristics : "",
     handoverInstructions: data.type === "found" ? data.handoverInstructions : "",
     isSensitiveDocument,
+    userMarkedSensitive,
     imageId,
     imageMimeType,
     extractedAttributes: null,
