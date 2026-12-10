@@ -1,5 +1,8 @@
-import { GoogleAuth } from "google-auth-library";
 import { MAX_STORED_IMAGE_BYTES } from "../config";
+import {
+  createFirestoreAuthProvider,
+  type FirestoreAuthProvider,
+} from "./firestore-auth";
 import type {
   AgentEventRecord,
   ClaimRecord,
@@ -18,34 +21,42 @@ interface FirestoreDoc {
 }
 
 /**
- * Google Cloud Firestore REST adapter using official google-auth-library.
- * Uses targeted single-field structured queries (zero composite index dependencies),
- * optimistic concurrency preconditions on critical updates, and 1 MiB inline image bounds.
+ * Google Cloud Firestore REST adapter supporting:
+ * - Vercel Workload Identity Federation (OIDC, zero static keys)
+ * - FIREBASE_SERVICE_ACCOUNT_JSON (server-only JSON credentials)
+ * - Application Default Credentials (local gcloud ADC / Cloud Run identity)
  */
 export class FirestoreStorageAdapter implements StorageAdapter {
   private readonly projectId: string;
   private readonly gcsBucketName: string;
-  private readonly auth: GoogleAuth;
+  private readonly authProvider: FirestoreAuthProvider;
 
-  constructor(projectId: string, gcsBucketName = "") {
+  constructor(
+    projectId: string,
+    gcsBucketName = "",
+    authProvider?: FirestoreAuthProvider
+  ) {
     this.projectId = projectId;
     this.gcsBucketName = gcsBucketName;
-    this.auth = new GoogleAuth({
-      scopes: [
-        "https://www.googleapis.com/auth/datastore",
-        ...(gcsBucketName
-          ? ["https://www.googleapis.com/auth/devstorage.read_write"]
-          : []),
-      ],
-    });
+    this.authProvider =
+      authProvider ??
+      createFirestoreAuthProvider({
+        scopes: [
+          "https://www.googleapis.com/auth/datastore",
+          ...(gcsBucketName
+            ? ["https://www.googleapis.com/auth/devstorage.read_write"]
+            : []),
+        ],
+      });
   }
 
   getDiagnostics(): StorageDiagnostics {
     return {
       mode: "firestore",
+      authMode: this.authProvider.mode,
       persistentInProd: true,
       imageStorage: this.gcsBucketName ? "gcs" : "firestore-inline",
-      detail: `Connected to Google Cloud Firestore (project: ${this.projectId}).`,
+      detail: `Connected to Google Cloud Firestore (project: ${this.projectId}, auth: ${this.authProvider.mode}).`,
     };
   }
 
@@ -55,7 +66,7 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       await this.requestJson(url);
       return {
         ok: true,
-        detail: `Firestore reachable (project: ${this.projectId}).`,
+        detail: `Firestore reachable (project: ${this.projectId}, auth: ${this.authProvider.mode}).`,
       };
     } catch (err) {
       return {
@@ -75,16 +86,7 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   private async getAccessToken(): Promise<string> {
-    const client = await this.auth.getClient();
-    const tokenResponse = await client.getAccessToken();
-    const token =
-      typeof tokenResponse === "string" ? tokenResponse : tokenResponse?.token;
-    if (!token) {
-      throw new Error(
-        "Unable to acquire Google Cloud access token for Firestore."
-      );
-    }
-    return token;
+    return this.authProvider.getAccessToken();
   }
 
   private async requestJson<T>(url: string, init?: RequestInit): Promise<T> {

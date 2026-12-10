@@ -21,6 +21,10 @@
   - Redesigned homepage with 2-column hero ("Lost doesn't mean gone."), illustrative SVG/CSS workflow preview, non-blocking skeleton metrics with retry, connected 4-agent pipeline, and 6-stage lifecycle timeline.
   - Upgraded `/matches` with side-by-side comparison and transparent score math, `/verify` with progress bar & attempt meter, `/claims` with 6-stage progress bar, `/auth` with isolated demo box, and `/agents` with expandable telemetry.
 
+- [x] **Vercel Deployment Readiness & Multi-Mode Firestore Auth:**
+  - Added server-only `src/lib/storage/firestore-auth.ts` supporting Vercel OIDC + GCP Workload Identity Federation (`wif-vercel-oidc` via `ExternalAccountClient`), `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64 JSON), and local/Cloud Run ADC (`adc`) in priority order.
+  - Configured `next.config.ts` (`VERCEL` builder compatibility while retaining Cloud Run `standalone` on Linux), added `export const maxDuration = 30` to AI-invoking API routes, and documented exact Vercel environment variables in `README.md` and `.env.example`.
+
 ## Actual Test Results
 
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors).

@@ -13,6 +13,7 @@ import { getStorage } from "@/lib/storage";
 import { updateReportSchema, validateImageMagicBytes } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 30;
 
 export async function GET(
   _req: Request,

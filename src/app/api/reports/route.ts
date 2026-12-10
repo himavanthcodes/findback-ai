@@ -14,6 +14,7 @@ import {
 } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 30;
 
 export async function GET(req: Request) {
   const storage = getStorage();

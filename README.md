@@ -47,8 +47,12 @@ FindBack AI autonomously analyzes images, descriptions, timestamps, and location
 
 - **Google Gemini API (`@google/genai`):**
   - Interactions API (`gemini-3.5-flash-lite` primary, `gemini-3.8-flash` fallback) with Zod schema enforcement, `retries: { strategy: "none" }` + `timeout_ms` + `AbortSignal.timeout`, per-model daily-quota cooldown circuit breaker, and deterministic fallback.
-- **Google Cloud Firestore (`src/lib/storage/firestore-adapter.ts`):**
+- **Google Cloud Firestore (`src/lib/storage/firestore-adapter.ts` & `firestore-auth.ts`):**
   - Native mode (`asia-south1`, project `findback-ai-4163a`) via `google-auth-library` REST client with single-field `runQuery` filters, optimistic concurrency (`currentDocument.updateTime`) on critical updates, and inline image compression enforcing `< 680 KB` raw (`< 1 MiB` Firestore document safety limit).
+  - Supports three server-only authentication modes automatically:
+    1. **Vercel OIDC + GCP Workload Identity Federation (`wif-vercel-oidc`):** Zero static private keys using `GCP_WORKLOAD_IDENTITY_PROVIDER` + `GCP_SERVICE_ACCOUNT_EMAIL`.
+    2. **Service Account JSON (`service-account-json`):** Server-only `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64 JSON).
+    3. **Application Default Credentials (`adc`):** Local `gcloud` ADC (`GOOGLE_APPLICATION_CREDENTIALS`) and Cloud Run attached service account identity.
   - Local dev adapter (`src/lib/storage/local-adapter.ts`) is strictly isolated to local development and automated tests; production fails closed if `FIREBASE_PROJECT_ID` is unset.
 
 ---
@@ -90,6 +94,27 @@ FindBack AI autonomously analyzes images, descriptions, timestamps, and location
    pnpm dev
    ```
    Open [http://localhost:8080](http://localhost:8080).
+
+---
+
+## Vercel Deployment (Serverless with Firestore Persistence)
+
+FindBack AI is fully compatible with Vercel (`next.config.ts` skips `standalone` output when `VERCEL=1`, uses `serverExternalPackages: ["sharp"]`, and sets `maxDuration = 30` on AI endpoints).
+
+1. **Recommended Auth — Workload Identity Federation (Zero Static Keys):**
+   - Enable **OIDC** in your Vercel project settings (uses Vercel's OIDC issuer `https://oidc.vercel.com/<team-slug>`).
+   - In GCP (`findback-ai-4163a`), create a Workload Identity Pool & OIDC Provider for your Vercel issuer and grant `roles/iam.workloadIdentityUser` on `findback-vercel@findback-ai-4163a.iam.gserviceaccount.com` (which already holds `roles/datastore.user`).
+   - Set these **server-only** Vercel Environment Variables:
+     - `FIREBASE_PROJECT_ID=findback-ai-4163a`
+     - `GCP_SERVICE_ACCOUNT_EMAIL=findback-vercel@findback-ai-4163a.iam.gserviceaccount.com`
+     - `GCP_WORKLOAD_IDENTITY_PROVIDER=projects/<PROJECT_NUMBER>/locations/global/workloadIdentityPools/<POOL_ID>/providers/<PROVIDER_ID>`
+     - `AUTH_SECRET=<32+-char-random-secret>`
+     - `GEMINI_API_KEY=<your-gemini-api-key>`
+     - `GEMINI_MODEL=gemini-3.5-flash-lite`
+     - `GEMINI_FALLBACK_MODEL=gemini-3.8-flash`
+2. **Alternative Auth — `FIREBASE_SERVICE_ACCOUNT_JSON`:**
+   - If Workload Identity Federation cannot be configured immediately, omit `GCP_*` variables and set `FIREBASE_SERVICE_ACCOUNT_JSON` (raw or base64-encoded JSON for `findback-vercel@findback-ai-4163a.iam.gserviceaccount.com`) alongside `FIREBASE_PROJECT_ID=findback-ai-4163a`, `AUTH_SECRET`, and `GEMINI_API_KEY`.
+   - Never prefix any of these variables with `NEXT_PUBLIC_`.
 
 ---
 

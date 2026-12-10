@@ -21,6 +21,7 @@ export interface ReportFilter {
 
 export interface StorageDiagnostics {
   mode: "firestore" | "local-dev";
+  authMode?: "wif-vercel-oidc" | "service-account-json" | "adc" | "none";
   persistentInProd: boolean;
   imageStorage: "gcs" | "firestore-inline" | "local-dev";
   detail: string;

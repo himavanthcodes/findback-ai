@@ -37,10 +37,11 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
   getDiagnostics(): StorageDiagnostics {
     return {
       mode: "local-dev",
+      authMode: "none",
       persistentInProd: false,
       imageStorage: "local-dev",
       detail:
-        "Using local JSON file adapter (.local-data). Suitable for local dev and automated tests; configure FIREBASE_PROJECT_ID for Cloud Run / production persistence.",
+        "Using local JSON file adapter (.local-data). Suitable for local dev and automated tests; configure FIREBASE_PROJECT_ID for Cloud Run / Vercel production persistence.",
     };
   }
 

@@ -9,6 +9,8 @@ import { getAuthenticatedUser } from "@/lib/auth/session";
 import { getStorage } from "@/lib/storage";
 import { submitVerificationAnswersSchema } from "@/lib/validation";
 
+export const maxDuration = 30;
+
 export async function POST(
   req: Request,
   context: { params: Promise<{ id: string }> }

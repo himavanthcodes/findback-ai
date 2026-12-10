@@ -18,6 +18,20 @@ const WEAK_PLACEHOLDER_SECRETS = new Set([
   "secret",
 ]);
 
+function inferProjectIdFromServiceAccount(raw?: string): string {
+  if (!raw?.trim()) return "";
+  try {
+    const trimmed = raw.trim();
+    const jsonText = trimmed.startsWith("{")
+      ? trimmed
+      : Buffer.from(trimmed, "base64").toString("utf8").trim();
+    const parsed = JSON.parse(jsonText) as { project_id?: unknown };
+    return typeof parsed.project_id === "string" ? parsed.project_id.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
 export function getAppConfig() {
   const isProd = process.env.NODE_ENV === "production";
   const matchThreshold = Number.parseFloat(process.env.MATCH_THRESHOLD || "0.52");
@@ -35,6 +49,10 @@ export function getAppConfig() {
         ? ""
         : "findback-local-dev-secret-change-in-production";
 
+  const firebaseProjectId =
+    process.env.FIREBASE_PROJECT_ID?.trim() ||
+    inferProjectIdFromServiceAccount(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+
   return {
     port: Number.parseInt(process.env.PORT || "8080", 10),
     isProd,
@@ -43,7 +61,7 @@ export function getAppConfig() {
     geminiModel: process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite",
     geminiFallbackModel:
       process.env.GEMINI_FALLBACK_MODEL?.trim() || "gemini-3.8-flash",
-    firebaseProjectId: process.env.FIREBASE_PROJECT_ID?.trim() || "",
+    firebaseProjectId,
     gcsBucketName: process.env.GCS_BUCKET_NAME?.trim() || "",
     allowLocalStorageInProd: process.env.ALLOW_LOCAL_STORAGE_IN_PROD === "true",
     matchThreshold: Number.isFinite(matchThreshold) ? matchThreshold : 0.52,
