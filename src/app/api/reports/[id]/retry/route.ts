@@ -39,6 +39,7 @@ export async function POST(
     return NextResponse.json({
       report: sanitizeReportForViewer(result.report, { viewerId: user.id }),
       matchesFound: result.matches.length,
+      updatedMatches: result.updatedMatches.length,
       events: result.events,
     });
   } catch (err) {

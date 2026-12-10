@@ -264,6 +264,17 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     return meta;
   }
 
+  async updateImage(
+    id: string,
+    patch: Partial<ImageRecord>
+  ): Promise<ImageRecord | null> {
+    const existing = await this.getDoc<ImageRecord>("images", id);
+    if (!existing) return null;
+    const updated: ImageRecord = { ...existing, ...patch, id: existing.id };
+    await this.putDoc("images", updated);
+    return updated;
+  }
+
   async createMatch(match: MatchRecord): Promise<MatchRecord> {
     const existing = await this.findMatchByReports(
       match.lostReportId,

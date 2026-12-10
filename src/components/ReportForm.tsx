@@ -42,6 +42,7 @@ export function ReportForm({ mode }: ReportFormProps) {
   const [privateCharacteristics, setPrivateCharacteristics] = useState("");
   const [handoverInstructions, setHandoverInstructions] = useState("");
   const [isSensitiveDocument, setIsSensitiveDocument] = useState(false);
+  const [sensitivityTouched, setSensitivityTouched] = useState(false);
 
   const [imageData, setImageData] = useState<{
     mimeType: "image/jpeg" | "image/png" | "image/webp";
@@ -77,17 +78,52 @@ export function ReportForm({ mode }: ReportFormProps) {
     const reader = new FileReader();
     reader.onload = () => {
       const dataUrl = String(reader.result || "");
-      const commaIdx = dataUrl.indexOf(",");
-      if (commaIdx === -1) {
-        setError("Unable to read image file.");
-        return;
-      }
-      setImageData({
-        mimeType: file.type as "image/jpeg" | "image/png" | "image/webp",
-        dataBase64: dataUrl.slice(commaIdx + 1),
-        previewUrl: dataUrl,
-        fileName: file.name,
-      });
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1024;
+        let width = img.naturalWidth || maxDim;
+        let height = img.naturalHeight || maxDim;
+        if (width > maxDim || height > maxDim) {
+          const scale = Math.min(maxDim / width, maxDim / height);
+          width = Math.max(1, Math.round(width * scale));
+          height = Math.max(1, Math.round(height * scale));
+        }
+
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (ctx && (file.size > 200 * 1024 || width !== img.naturalWidth)) {
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressedUrl = canvas.toDataURL("image/jpeg", 0.84);
+          const commaIdx = compressedUrl.indexOf(",");
+          if (commaIdx !== -1) {
+            setImageData({
+              mimeType: "image/jpeg",
+              dataBase64: compressedUrl.slice(commaIdx + 1),
+              previewUrl: compressedUrl,
+              fileName: file.name,
+            });
+            return;
+          }
+        }
+
+        const commaIdx = dataUrl.indexOf(",");
+        if (commaIdx === -1) {
+          setError("Unable to read image file.");
+          return;
+        }
+        setImageData({
+          mimeType: file.type as "image/jpeg" | "image/png" | "image/webp",
+          dataBase64: dataUrl.slice(commaIdx + 1),
+          previewUrl: dataUrl,
+          fileName: file.name,
+        });
+      };
+      img.onerror = () => {
+        setError("Unable to decode selected image.");
+      };
+      img.src = dataUrl;
     };
     reader.readAsDataURL(file);
   }
@@ -336,6 +372,8 @@ export function ReportForm({ mode }: ReportFormProps) {
                 setCategory(next);
                 if (next === "id_cards_documents") {
                   setIsSensitiveDocument(true);
+                } else if (!sensitivityTouched) {
+                  setIsSensitiveDocument(false);
                 }
               }}
               className="mt-1.5 min-h-[46px] w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-base text-slate-900"
@@ -552,7 +590,10 @@ export function ReportForm({ mode }: ReportFormProps) {
                 name="isSensitiveDocument"
                 type="checkbox"
                 checked={isSensitiveDocument}
-                onChange={(e) => setIsSensitiveDocument(e.target.checked)}
+                onChange={(e) => {
+                  setSensitivityTouched(true);
+                  setIsSensitiveDocument(e.target.checked);
+                }}
                 className="mt-1 h-4 w-4 accent-[#0d9488]"
               />
               <label

@@ -22,6 +22,7 @@ export async function GET(req: Request) {
     ? await gemini.verifyModelHealth(false)
     : {
         configured: gemini.isConfigured(),
+        generationReady: gemini.isConfigured(),
         status: gemini.isConfigured() ? ("connected" as const) : ("unconfigured" as const),
         primaryModel: process.env.GEMINI_MODEL || "gemini-3.8-flash",
         fallbackModel: process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite",

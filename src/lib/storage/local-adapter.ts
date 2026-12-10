@@ -185,6 +185,18 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     return db.images.find((img) => img.id === id) ?? null;
   }
 
+  async updateImage(
+    id: string,
+    patch: Partial<ImageRecord>
+  ): Promise<ImageRecord | null> {
+    return this.withWriteLock((db) => {
+      const idx = db.images.findIndex((img) => img.id === id);
+      if (idx === -1) return null;
+      db.images[idx] = { ...db.images[idx], ...patch, id: db.images[idx].id };
+      return db.images[idx];
+    });
+  }
+
   async createMatch(match: MatchRecord): Promise<MatchRecord> {
     return this.withWriteLock((db) => {
       const dup = db.matches.find(

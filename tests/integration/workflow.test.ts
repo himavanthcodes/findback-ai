@@ -269,4 +269,154 @@ describe("Full Multi-Agent Lost & Found Integration Workflow", () => {
     const events = await storage.listAgentEvents(50);
     expect(events.length).toBeGreaterThanOrEqual(8);
   });
+
+  it("recalculates existing match with image comparison on retry without duplicates and normalizes headphone sensitivity", async () => {
+    const validPngB64 = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]).toString("base64");
+
+    await storage.saveImage({
+      id: "img_lost_hp",
+      ownerId: "user_owner",
+      reportId: "rep_lost_hp",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      dataBase64: validPngB64,
+      isSensitive: false,
+      createdAt: new Date().toISOString(),
+    });
+    await storage.saveImage({
+      id: "img_found_hp",
+      ownerId: "user_finder",
+      reportId: "rep_found_hp",
+      mimeType: "image/png",
+      sizeBytes: 12,
+      dataBase64: validPngB64,
+      isSensitive: true, // stale false positive
+      createdAt: new Date().toISOString(),
+    });
+
+    const lostHp: ReportRecord = {
+      id: "rep_lost_hp",
+      userId: "user_owner",
+      type: "lost",
+      itemName: "Sony Wireless Headphones",
+      category: "electronics",
+      description: "Black Sony wireless headphones lost near library study tables",
+      color: "Black",
+      brand: "Sony",
+      location: "Main Library",
+      eventDateTime: "2026-12-10T09:00:00.000Z",
+      additionalInfo: "",
+      privateCharacteristics: "",
+      handoverInstructions: "",
+      isSensitiveDocument: false,
+      imageId: "img_lost_hp",
+      imageMimeType: "image/png",
+      extractedAttributes: null,
+      aiAnalysisStatus: "pending",
+      aiErrorMessage: null,
+      status: "reported",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    const foundHp: ReportRecord = {
+      id: "rep_found_hp",
+      userId: "user_finder",
+      type: "found",
+      itemName: "Black Sony Headphones",
+      category: "electronics",
+      description: "Found black Sony wireless headphones on library study table",
+      color: "Black",
+      brand: "Sony",
+      location: "Main Library",
+      eventDateTime: "2026-12-10T10:00:00.000Z",
+      additionalInfo: "",
+      privateCharacteristics: "Scratch inside left earcup",
+      handoverInstructions: "Main Library Security Desk",
+      isSensitiveDocument: true, // false positive on electronics
+      imageId: "img_found_hp",
+      imageMimeType: "image/png",
+      extractedAttributes: null,
+      aiAnalysisStatus: "pending",
+      aiErrorMessage: null,
+      status: "reported",
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    await storage.createReport(lostHp);
+
+    // Phase 1: submit lost report, then found report while Gemini is unavailable
+    const offlineGemini = new GeminiProvider({ apiKey: "" });
+    await orchestrateNewReport({ report: lostHp, storage, gemini: offlineGemini });
+
+    await storage.createReport(foundHp);
+    const initialFound = await orchestrateNewReport({
+      report: foundHp,
+      storage,
+      gemini: offlineGemini,
+    });
+    expect(initialFound.matches).toHaveLength(1);
+    expect(initialFound.matches[0].imageComparisonStatus).toBe("ai_unavailable");
+    expect(initialFound.matches[0].factorScores.image).toBeNull();
+
+    // Phase 2: retry with working Gemini multimodal client
+    const workingClient: GeminiClientLike = {
+      interactions: {
+        async create(params) {
+          const text = JSON.stringify(params.input);
+          if (text.includes("Compare these two lost-and-found photos")) {
+            return {
+              output_text: JSON.stringify({
+                similarityScore: 0.91,
+                matchingVisualCues: ["matte black over-ear design", "Sony logo"],
+                differences: [],
+                rationale: "Both photos show identical black Sony over-ear headphones.",
+              }),
+            };
+          }
+          return {
+            output_text: JSON.stringify({
+              normalizedCategory: "electronics",
+              objectType: "headphones",
+              primaryColors: ["black"],
+              brand: "Sony",
+              material: "plastic",
+              distinguishingCues: ["over-ear"],
+              suggestedSensitive: false,
+              summary: "Black Sony wireless over-ear headphones.",
+            }),
+          };
+        },
+      },
+    };
+    const onlineGemini = new GeminiProvider({
+      apiKey: "valid-key",
+      client: workingClient,
+    });
+
+    const retryRes = await orchestrateRetryAnalysis({
+      reportId: foundHp.id,
+      actorId: "user_finder",
+      storage,
+      gemini: onlineGemini,
+    });
+
+    // Sensitivity corrected on both report & image
+    expect(retryRes.report.isSensitiveDocument).toBe(false);
+    expect((await storage.getImageById("img_found_hp"))?.isSensitive).toBe(false);
+
+    // Existing match updated in place with image similarity, zero duplicate matches or notifications
+    expect(retryRes.matches).toHaveLength(0);
+    expect(retryRes.updatedMatches).toHaveLength(1);
+    const matches = await storage.listAllMatches();
+    expect(matches).toHaveLength(1);
+    expect(matches[0].aiVisualComparisonUsed).toBe(true);
+    expect(matches[0].imageComparisonStatus).toBe("completed");
+    expect(matches[0].factorScores.image).toBe(0.91);
+    expect(matches[0].factorScores.weightedBaseScore).toBeDefined();
+
+    const ownerNotifs = await storage.listNotificationsForUser("user_owner");
+    expect(ownerNotifs.filter((n) => n.type === "potential_match")).toHaveLength(1);
+  });
 });

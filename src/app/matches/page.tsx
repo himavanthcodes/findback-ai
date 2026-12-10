@@ -158,25 +158,72 @@ export default function MatchesPage() {
         <div className="space-y-5">
           {items.map(({ match, role, lostReport, foundReport, claim }) => {
             const pct = Math.round(match.overallScore * 100);
+            const bothHaveImages = Boolean(
+              lostReport?.hasImage && foundReport?.hasImage
+            );
+
+            let imageValueLabel = "No Photo";
+            let imageStatusDetail = "Excluded (missing photo)";
+            if (match.factorScores.image !== null) {
+              imageValueLabel = `${Math.round(match.factorScores.image * 100)}%`;
+              imageStatusDetail = "Visual AI compared";
+            } else if (bothHaveImages) {
+              if (match.imageComparisonStatus === "ai_unavailable") {
+                imageValueLabel = "AI Unavailable";
+                imageStatusDetail =
+                  "Both photos attached; visual AI unavailable";
+              } else if (match.imageComparisonStatus === "skipped_low_text") {
+                imageValueLabel = "Skipped";
+                imageStatusDetail = "Below text pre-filter threshold";
+              } else {
+                imageValueLabel = "Not Compared";
+                imageStatusDetail =
+                  "Both photos attached; retry AI analysis in My Reports";
+              }
+            }
+
+            const weightedBase =
+              match.factorScores.weightedBaseScore ??
+              Number(
+                (
+                  (match.factorScores.image ?? 0) * match.weightsUsed.image +
+                  match.factorScores.description *
+                    match.weightsUsed.description +
+                  match.factorScores.location * match.weightsUsed.location +
+                  match.factorScores.time * match.weightsUsed.time
+                ).toFixed(4)
+              );
+            const basePct = Math.round(weightedBase * 100);
+            const catPct = Math.round(match.factorScores.categoryBonus * 100);
+            const brandColorPct = Math.round(
+              match.factorScores.brandColorBonus * 100
+            );
+
             const factors = [
               {
                 label: "Image Intelligence",
-                score: match.factorScores.image,
+                valueLabel: imageValueLabel,
+                detail: imageStatusDetail,
                 weight: match.weightsUsed.image,
               },
               {
                 label: "Description Similarity",
-                score: match.factorScores.description,
+                valueLabel: `${Math.round(
+                  match.factorScores.description * 100
+                )}%`,
+                detail: "Text & extracted attributes",
                 weight: match.weightsUsed.description,
               },
               {
                 label: "Location Compatibility",
-                score: match.factorScores.location,
+                valueLabel: `${Math.round(match.factorScores.location * 100)}%`,
+                detail: "Campus zone & proximity",
                 weight: match.weightsUsed.location,
               },
               {
                 label: "Timestamp Alignment",
-                score: match.factorScores.time,
+                valueLabel: `${Math.round(match.factorScores.time * 100)}%`,
+                detail: "Chronological plausibility",
                 weight: match.weightsUsed.time,
               },
             ];
@@ -195,7 +242,8 @@ export default function MatchesPage() {
                       </span>
                       <StatusBadge status={match.status} />
                       <span className="text-xs font-medium text-slate-500">
-                        Your role: {role === "owner" ? "Lost Item Owner" : "Finder"}
+                        Your role:{" "}
+                        {role === "owner" ? "Lost Item Owner" : "Finder"}
                       </span>
                     </div>
                     <h2 className="mt-2 text-lg font-bold text-slate-900">
@@ -254,12 +302,28 @@ export default function MatchesPage() {
                         <span>Weight {(f.weight * 100).toFixed(0)}%</span>
                       </div>
                       <p className="mt-1 text-base font-bold text-slate-900">
-                        {f.score === null
-                          ? "N/A (no photo)"
-                          : `${Math.round(f.score * 100)}%`}
+                        {f.valueLabel}
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-slate-500">
+                        {f.detail}
                       </p>
                     </div>
                   ))}
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5 text-xs text-slate-700">
+                  <span className="font-semibold text-slate-900">
+                    Score Breakdown:
+                  </span>
+                  <span>Weighted Factors: {basePct}%</span>
+                  <span aria-hidden="true">+</span>
+                  <span>Category Match: +{catPct}%</span>
+                  <span aria-hidden="true">+</span>
+                  <span>Brand &amp; Color: +{brandColorPct}%</span>
+                  <span aria-hidden="true">=</span>
+                  <strong className="font-bold text-[#0f2544]">
+                    {pct}% Overall Similarity
+                  </strong>
                 </div>
 
                 <div className="mt-4 grid gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2">

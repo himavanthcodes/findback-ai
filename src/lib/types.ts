@@ -135,9 +135,16 @@ export interface MatchFactorScores {
   description: number;
   location: number;
   time: number;
+  weightedBaseScore?: number;
   categoryBonus: number;
   brandColorBonus: number;
 }
+
+export type ImageComparisonStatus =
+  | "completed"
+  | "missing_photo"
+  | "ai_unavailable"
+  | "skipped_low_text";
 
 export interface MatchWeights {
   image: number;
@@ -167,6 +174,8 @@ export interface MatchRecord {
   weightsUsed: MatchWeights;
   explanation: string;
   aiVisualComparisonUsed: boolean;
+  imageComparisonStatus?: ImageComparisonStatus;
+  imageComparisonNote?: string;
   disclaimer: string;
   status: MatchStatus;
   createdAt: string;

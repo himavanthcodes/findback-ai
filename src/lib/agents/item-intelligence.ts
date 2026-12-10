@@ -1,7 +1,26 @@
-import { extractAttributesDeterministically } from "../ai/deterministic";
+import {
+  extractAttributesDeterministically,
+  hasSensitiveDocumentKeywords,
+} from "../ai/deterministic";
 import type { GeminiProvider } from "../ai/gemini";
 import type { StorageAdapter } from "../storage/types";
 import type { AgentEventRecord, ReportRecord } from "../types";
+
+function resolveSensitiveClassification(
+  report: ReportRecord,
+  suggestedSensitive: boolean
+): boolean {
+  const combinedText = `${report.itemName} ${report.description} ${report.additionalInfo}`;
+  const keywordMatch = hasSensitiveDocumentKeywords(combinedText);
+
+  if (report.category === "id_cards_documents" || suggestedSensitive || keywordMatch) {
+    return true;
+  }
+
+  // Non-document items (e.g. electronics/headphones) should not remain locked as sensitive
+  // documents when both category and AI/keyword analysis confirm no personal identity document.
+  return false;
+}
 
 export interface ItemIntelligenceOutput {
   report: ReportRecord;
@@ -67,14 +86,26 @@ export async function runItemIntelligenceAgent(params: {
         imageMimeType,
       });
 
-      const isSensitive =
-        report.isSensitiveDocument || attributes.suggestedSensitive;
+      const isSensitive = resolveSensitiveClassification(
+        report,
+        attributes.suggestedSensitive
+      );
+
+      if (report.imageId && isSensitive !== report.isSensitiveDocument) {
+        await storage.updateImage(report.imageId, { isSensitive });
+      }
 
       const updated =
         (await storage.updateReport(report.id, {
           extractedAttributes: attributes,
           aiAnalysisStatus: "completed",
-          aiErrorMessage: null,
+          aiErrorMessage: meta.usedFallback
+            ? `Analyzed with fallback model (${meta.modelUsed})${
+                meta.primaryFailureReason
+                  ? `: ${meta.primaryFailureReason}`
+                  : ""
+              }`
+            : null,
           isSensitiveDocument: isSensitive,
         })) ?? report;
 
@@ -103,11 +134,19 @@ export async function runItemIntelligenceAgent(params: {
       const reason =
         err instanceof Error ? err.message : "Gemini analysis failed.";
       const fallbackAttrs = extractAttributesDeterministically(report);
+      const isSensitive = resolveSensitiveClassification(
+        report,
+        fallbackAttrs.suggestedSensitive
+      );
+      if (report.imageId && isSensitive !== report.isSensitiveDocument) {
+        await storage.updateImage(report.imageId, { isSensitive });
+      }
       const updated =
         (await storage.updateReport(report.id, {
           extractedAttributes: fallbackAttrs,
           aiAnalysisStatus: "degraded",
           aiErrorMessage: reason,
+          isSensitiveDocument: isSensitive,
         })) ?? report;
 
       const event: AgentEventRecord = {
@@ -132,12 +171,20 @@ export async function runItemIntelligenceAgent(params: {
 
   // Gemini unconfigured -> clean deterministic extraction
   const detAttrs = extractAttributesDeterministically(report);
+  const isSensitive = resolveSensitiveClassification(
+    report,
+    detAttrs.suggestedSensitive
+  );
+  if (report.imageId && isSensitive !== report.isSensitiveDocument) {
+    await storage.updateImage(report.imageId, { isSensitive });
+  }
   const updated =
     (await storage.updateReport(report.id, {
       extractedAttributes: detAttrs,
       aiAnalysisStatus: "degraded",
       aiErrorMessage:
         "GEMINI_API_KEY is not configured. Using deterministic attribute analysis.",
+      isSensitiveDocument: isSensitive,
     })) ?? report;
 
   const event: AgentEventRecord = {

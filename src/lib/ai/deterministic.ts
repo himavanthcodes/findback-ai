@@ -84,6 +84,29 @@ export function jaccardSimilarity(tokensA: string[], tokensB: string[]): number 
   return union === 0 ? 0 : intersection / union;
 }
 
+const SENSITIVE_DOCUMENT_KEYWORDS = [
+  "id card",
+  "student id",
+  "campus id",
+  "passport",
+  "driver license",
+  "driver's license",
+  "driving license",
+  "aadhaar",
+  "ssn",
+  "social security",
+  "credit card",
+  "debit card",
+  "national id",
+  "access badge",
+  "id badge",
+];
+
+export function hasSensitiveDocumentKeywords(text: string): boolean {
+  const lower = text.toLowerCase();
+  return SENSITIVE_DOCUMENT_KEYWORDS.some((kw) => lower.includes(kw));
+}
+
 export function extractAttributesDeterministically(
   report: Pick<
     ReportRecord,
@@ -106,21 +129,9 @@ export function extractAttributesDeterministically(
     if (combined.includes(c)) detectedColors.add(c);
   }
 
-  const sensitiveKeywords = [
-    "id card",
-    "student id",
-    "passport",
-    "driver",
-    "license",
-    "aadhaar",
-    "ssn",
-    "credit card",
-    "debit card",
-    "badge",
-  ];
   const suggestedSensitive =
     report.category === "id_cards_documents" ||
-    sensitiveKeywords.some((kw) => combined.includes(kw));
+    hasSensitiveDocumentKeywords(combined);
 
   const tokens = tokenize(`${report.itemName} ${report.description}`);
   const cues = Array.from(new Set(tokens)).slice(0, 6);

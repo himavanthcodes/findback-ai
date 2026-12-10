@@ -9,17 +9,17 @@ describe("GeminiProvider resilience and fallback", () => {
     expect(health.status).toBe("unconfigured");
   });
 
-  it("retries transient 429 errors and succeeds", async () => {
+  it("retries transient 503 server errors and succeeds", async () => {
     let calls = 0;
     const mockClient: GeminiClientLike = {
       interactions: {
         async create() {
           calls += 1;
           if (calls === 1) {
-            const err = new Error("429 Rate limit exceeded") as Error & {
+            const err = new Error("503 Service unavailable") as Error & {
               status?: number;
             };
-            err.status = 429;
+            err.status = 503;
             throw err;
           }
           return {
@@ -117,5 +117,45 @@ describe("GeminiProvider resilience and fallback", () => {
         additionalInfo: "",
       })
     ).rejects.toThrow();
+  });
+
+  it("immediately switches to fallback model on daily quota 429 and cools down primary", async () => {
+    const calledModels: string[] = [];
+    const mockClient: GeminiClientLike = {
+      interactions: {
+        async create(params) {
+          calledModels.push(params.model);
+          if (params.model === "gemini-3.8-flash") {
+            const err = new Error(
+              "429 Rate limit exceeded for model gemini-3.8-flash (limit: 20 requests per day on Free Tier)."
+            ) as Error & { status?: number };
+            err.status = 429;
+            throw err;
+          }
+          return { output_text: JSON.stringify({ ok: true }) };
+        },
+      },
+    };
+
+    const provider = new GeminiProvider({
+      apiKey: "test-key",
+      primaryModel: "gemini-3.8-flash",
+      fallbackModel: "gemini-3.5-flash-lite",
+      client: mockClient,
+    });
+
+    const health1 = await provider.verifyModelHealth(true);
+    expect(health1.generationReady).toBe(true);
+    expect(health1.status).toBe("degraded");
+    expect(health1.activeModelUsed).toBe("gemini-3.5-flash-lite");
+    expect(calledModels).toEqual(["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+
+    // Second call skips cooled-down primary directly
+    await provider.verifyModelHealth(true);
+    expect(calledModels).toEqual([
+      "gemini-3.8-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.5-flash-lite",
+    ]);
   });
 });

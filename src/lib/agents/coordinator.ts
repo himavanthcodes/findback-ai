@@ -25,6 +25,7 @@ import {
 export interface ReportWorkflowResult {
   report: ReportRecord;
   matches: MatchRecord[];
+  updatedMatches: MatchRecord[];
   events: AgentEventRecord[];
 }
 
@@ -66,6 +67,7 @@ export async function orchestrateNewReport(params: {
   return {
     report: latestReport,
     matches: detective.createdMatches,
+    updatedMatches: detective.updatedMatches,
     events: [intel.event, detective.event, coordinatorEvent],
   };
 }
@@ -104,6 +106,7 @@ export async function orchestrateRetryAnalysis(params: {
     storage,
     gemini,
     workflowId,
+    recalculateExisting: true,
   });
 
   const coordinatorEvent = await coordinateMatchesCreated({
@@ -118,6 +121,7 @@ export async function orchestrateRetryAnalysis(params: {
   return {
     report: latestReport,
     matches: detective.createdMatches,
+    updatedMatches: detective.updatedMatches,
     events: [intel.event, detective.event, coordinatorEvent],
   };
 }

@@ -47,6 +47,10 @@ export interface StorageAdapter {
   // Images
   saveImage(image: ImageRecord): Promise<ImageRecord>;
   getImageById(id: string): Promise<ImageRecord | null>;
+  updateImage(
+    id: string,
+    patch: Partial<ImageRecord>
+  ): Promise<ImageRecord | null>;
 
   // Matches
   createMatch(match: MatchRecord): Promise<MatchRecord>;

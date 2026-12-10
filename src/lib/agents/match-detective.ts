@@ -4,6 +4,7 @@ import { getAppConfig } from "../config";
 import type { StorageAdapter } from "../storage/types";
 import type {
   AgentEventRecord,
+  ImageComparisonStatus,
   MatchRecord,
   ReportRecord,
 } from "../types";
@@ -11,6 +12,7 @@ import { computeMatchScore } from "./scoring";
 
 export interface MatchDetectiveOutput {
   createdMatches: MatchRecord[];
+  updatedMatches: MatchRecord[];
   evaluatedCandidates: number;
   event: AgentEventRecord;
 }
@@ -18,16 +20,24 @@ export interface MatchDetectiveOutput {
 /**
  * Agent 2 — Match Detective Agent
  * Pre-filters compatible opposite-type candidates before invoking Gemini image comparison,
- * calculates explainable scores, and prevents duplicate match records.
+ * calculates explainable scores, recalculates existing matches on reanalysis,
+ * and prevents duplicate match records.
  */
 export async function runMatchDetectiveAgent(params: {
   sourceReport: ReportRecord;
   storage: StorageAdapter;
   gemini: GeminiProvider;
   workflowId: string;
+  recalculateExisting?: boolean;
 }): Promise<MatchDetectiveOutput> {
   const start = Date.now();
-  const { sourceReport, storage, gemini, workflowId } = params;
+  const {
+    sourceReport,
+    storage,
+    gemini,
+    workflowId,
+    recalculateExisting = false,
+  } = params;
   const cfg = getAppConfig();
 
   const oppositeType = sourceReport.type === "lost" ? "found" : "lost";
@@ -47,6 +57,7 @@ export async function runMatchDetectiveAgent(params: {
   });
 
   const createdMatches: MatchRecord[] = [];
+  const updatedMatches: MatchRecord[] = [];
   let aiVisualComparisons = 0;
 
   for (const candidate of eligibleCandidates) {
@@ -54,12 +65,19 @@ export async function runMatchDetectiveAgent(params: {
     const foundReport =
       sourceReport.type === "found" ? sourceReport : candidate;
 
-    // Duplicate match prevention
     const existing = await storage.findMatchByReports(
       lostReport.id,
       foundReport.id
     );
-    if (existing) {
+
+    const shouldRecalculate =
+      Boolean(existing) &&
+      (recalculateExisting ||
+        (Boolean(lostReport.imageId && foundReport.imageId) &&
+          !existing?.aiVisualComparisonUsed &&
+          gemini.isConfigured()));
+
+    if (existing && !shouldRecalculate) {
       continue;
     }
 
@@ -73,36 +91,54 @@ export async function runMatchDetectiveAgent(params: {
     let imageSimilarity: number | null = null;
     let imageRationale: string | undefined;
     let aiVisualComparisonUsed = false;
+    let imageComparisonStatus: ImageComparisonStatus = "missing_photo";
+    let imageComparisonNote =
+      "At least one report does not include an uploaded photo.";
 
     const bothHaveImages = Boolean(lostReport.imageId && foundReport.imageId);
-    if (
-      bothHaveImages &&
-      gemini.isConfigured() &&
-      prelim.overallScore >= 0.25 &&
-      aiVisualComparisons < 3 // bounded AI visual calls per report submission
-    ) {
-      const [lostImg, foundImg] = await Promise.all([
-        storage.getImageById(lostReport.imageId!),
-        storage.getImageById(foundReport.imageId!),
-      ]);
+    if (bothHaveImages) {
+      if (!gemini.isConfigured()) {
+        imageComparisonStatus = "ai_unavailable";
+        imageComparisonNote =
+          "Both reports have photos, but Gemini API credentials are not configured.";
+      } else if (prelim.overallScore < 0.25) {
+        imageComparisonStatus = "skipped_low_text";
+        imageComparisonNote =
+          "Both reports have photos, but text/location/time pre-filter fell below comparison threshold.";
+      } else if (aiVisualComparisons >= 3) {
+        imageComparisonStatus = "ai_unavailable";
+        imageComparisonNote =
+          "Skipped image comparison due to per-submission visual call budget.";
+      } else {
+        const [lostImg, foundImg] = await Promise.all([
+          storage.getImageById(lostReport.imageId!),
+          storage.getImageById(foundReport.imageId!),
+        ]);
 
-      if (lostImg && foundImg) {
-        try {
-          const visual = await gemini.compareItemImages({
-            lostImageBase64: lostImg.dataBase64,
-            lostImageMimeType: lostImg.mimeType,
-            foundImageBase64: foundImg.dataBase64,
-            foundImageMimeType: foundImg.mimeType,
-            lostItemName: lostReport.itemName,
-            foundItemName: foundReport.itemName,
-          });
-          imageSimilarity = visual.similarityScore;
-          imageRationale = visual.rationale;
-          aiVisualComparisonUsed = true;
-          aiVisualComparisons += 1;
-        } catch {
-          // Graceful fallback: omit artificial image similarity and re-normalize weights
-          imageSimilarity = null;
+        if (lostImg && foundImg) {
+          try {
+            const visual = await gemini.compareItemImages({
+              lostImageBase64: lostImg.dataBase64,
+              lostImageMimeType: lostImg.mimeType,
+              foundImageBase64: foundImg.dataBase64,
+              foundImageMimeType: foundImg.mimeType,
+              lostItemName: lostReport.itemName,
+              foundItemName: foundReport.itemName,
+            });
+            imageSimilarity = visual.similarityScore;
+            imageRationale = visual.rationale;
+            aiVisualComparisonUsed = true;
+            aiVisualComparisons += 1;
+            imageComparisonStatus = "completed";
+            imageComparisonNote = `Visual comparison completed (${visual.meta.modelUsed}).`;
+          } catch (err) {
+            imageSimilarity = null;
+            imageComparisonStatus = "ai_unavailable";
+            imageComparisonNote =
+              err instanceof Error
+                ? `Both reports have photos, but Gemini visual comparison failed (${err.message}).`
+                : "Both reports have photos, but Gemini visual comparison failed.";
+          }
         }
       }
     }
@@ -113,6 +149,23 @@ export async function runMatchDetectiveAgent(params: {
       imageSimilarity,
       imageRationale,
     });
+
+    if (existing) {
+      const updated = await storage.updateMatch(existing.id, {
+        overallScore: finalScore.overallScore,
+        factorScores: finalScore.factorScores,
+        weightsUsed: finalScore.weightsUsed,
+        explanation: finalScore.explanation,
+        aiVisualComparisonUsed,
+        imageComparisonStatus,
+        imageComparisonNote,
+        disclaimer: finalScore.disclaimer,
+      });
+      if (updated) {
+        updatedMatches.push(updated);
+      }
+      continue;
+    }
 
     if (finalScore.overallScore >= cfg.matchThreshold) {
       const now = new Date().toISOString();
@@ -127,6 +180,8 @@ export async function runMatchDetectiveAgent(params: {
         weightsUsed: finalScore.weightsUsed,
         explanation: finalScore.explanation,
         aiVisualComparisonUsed,
+        imageComparisonStatus,
+        imageComparisonNote,
         disclaimer: finalScore.disclaimer,
         status: "potential_match",
         createdAt: now,
@@ -141,12 +196,13 @@ export async function runMatchDetectiveAgent(params: {
     id: `evt_${crypto.randomUUID()}`,
     workflowId,
     agentName: "MatchDetectiveAgent",
-    action: "candidate_matching",
+    action: recalculateExisting ? "recalculate_matches" : "candidate_matching",
     status: "completed",
-    summary: `Evaluated ${eligibleCandidates.length} compatible ${oppositeType} candidate(s) for "${sourceReport.itemName}"; created ${createdMatches.length} potential match(es).`,
+    summary: `Evaluated ${eligibleCandidates.length} compatible ${oppositeType} candidate(s) for "${sourceReport.itemName}"; created ${createdMatches.length} new match(es), updated ${updatedMatches.length} existing match(es).`,
     details: {
       evaluatedCandidates: eligibleCandidates.length,
       createdMatches: createdMatches.length,
+      updatedMatches: updatedMatches.length,
       aiVisualComparisons,
       threshold: cfg.matchThreshold,
     },
@@ -158,6 +214,7 @@ export async function runMatchDetectiveAgent(params: {
 
   return {
     createdMatches,
+    updatedMatches,
     evaluatedCandidates: eligibleCandidates.length,
     event,
   };

@@ -145,16 +145,20 @@ export function computeMatchScore(params: {
     hasImageScore
   );
 
-  const weightedCore =
-    (clampedImage ?? 0) * weightsUsed.image +
-    descriptionScore * weightsUsed.description +
-    locationScore * weightsUsed.location +
-    timeScore * weightsUsed.time;
+  const weightedBaseScore = Number(
+    (
+      (clampedImage ?? 0) * weightsUsed.image +
+      descriptionScore * weightsUsed.description +
+      locationScore * weightsUsed.location +
+      timeScore * weightsUsed.time
+    ).toFixed(4)
+  );
 
   const overallScore = Number(
-    Math.min(1, Math.max(0, weightedCore + categoryBonus + brandColorBonus)).toFixed(
-      4
-    )
+    Math.min(
+      1,
+      Math.max(0, weightedBaseScore + categoryBonus + brandColorBonus)
+    ).toFixed(4)
   );
 
   const parts: string[] = [];
@@ -166,15 +170,19 @@ export function computeMatchScore(params: {
     );
   } else {
     parts.push(
-      "No dual-photo comparison available; weights adjusted dynamically across text, location, and time"
+      "Image comparison excluded from weighted average; weights normalized across description, location, and time"
     );
   }
-  parts.push(`Description match ${(descriptionScore * 100).toFixed(0)}%`);
-  parts.push(`Location compatibility ${(locationScore * 100).toFixed(0)}%`);
-  parts.push(`Time alignment ${(timeScore * 100).toFixed(0)}%`);
-  if (brandColorBonus > 0) {
-    parts.push("Color/brand attributes align");
-  }
+  parts.push(`Description ${(descriptionScore * 100).toFixed(0)}%`);
+  parts.push(`Location ${(locationScore * 100).toFixed(0)}%`);
+  parts.push(`Time ${(timeScore * 100).toFixed(0)}%`);
+  parts.push(
+    `Base weighted score ${(weightedBaseScore * 100).toFixed(0)}% + category (+${(
+      categoryBonus * 100
+    ).toFixed(0)}%) + brand/color (+${(brandColorBonus * 100).toFixed(
+      0
+    )}%) = ${(overallScore * 100).toFixed(0)}%`
+  );
 
   return {
     overallScore,
@@ -183,6 +191,7 @@ export function computeMatchScore(params: {
       description: descriptionScore,
       location: locationScore,
       time: timeScore,
+      weightedBaseScore,
       categoryBonus,
       brandColorBonus,
     },

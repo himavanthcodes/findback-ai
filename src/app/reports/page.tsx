@@ -236,23 +236,22 @@ export default function MyReportsPage() {
                       ? ` (${report.extractedAttributes.modelUsed})`
                       : ""}
                   </span>
-                  {(report.aiAnalysisStatus === "degraded" ||
-                    report.aiAnalysisStatus === "failed") && (
-                    <button
-                      type="button"
-                      disabled={retryingId === report.id}
-                      onClick={() => void handleRetry(report.id)}
-                      className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-800 hover:bg-slate-50"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${
-                          retryingId === report.id ? "animate-spin" : ""
-                        }`}
-                        aria-hidden="true"
-                      />
-                      Retry AI Analysis
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    disabled={retryingId === report.id}
+                    onClick={() => void handleRetry(report.id)}
+                    className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-800 hover:bg-slate-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${
+                        retryingId === report.id ? "animate-spin" : ""
+                      }`}
+                      aria-hidden="true"
+                    />
+                    {report.aiAnalysisStatus === "completed"
+                      ? "Re-analyze & Recalculate"
+                      : "Retry AI Analysis"}
+                  </button>
                 </div>
               </div>
 
