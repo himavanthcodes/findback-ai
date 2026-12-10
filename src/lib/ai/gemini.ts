@@ -9,54 +9,16 @@ import type {
   VerificationQuestion,
 } from "../types";
 import { sanitizeUntrustedText } from "../validation";
+import {
+  classifyGeminiError,
+  itemExtractionResponseSchema,
+  logSanitizedGeminiError,
+  sanitizeGeneratedQuestions,
+  verificationEvaluationResponseSchema,
+  verificationQuestionsResponseSchema,
+  visualComparisonResponseSchema,
+} from "./gemini-schemas";
 import { optimizeImageForGemini } from "./image-optimizer";
-
-const itemExtractionResponseSchema = z.object({
-  normalizedCategory: z.enum([
-    "electronics",
-    "id_cards_documents",
-    "wallets_bags",
-    "keys",
-    "books_stationery",
-    "accessories_clothing",
-    "other",
-  ]),
-  objectType: z.string().min(1).max(100),
-  primaryColors: z.array(z.string().max(40)).max(5),
-  brand: z.string().max(60).nullable(),
-  material: z.string().max(60).nullable(),
-  distinguishingCues: z.array(z.string().max(120)).max(8),
-  suggestedSensitive: z.boolean(),
-  summary: z.string().min(3).max(260),
-});
-
-const visualComparisonResponseSchema = z.object({
-  similarityScore: z.number().min(0).max(1),
-  matchingVisualCues: z.array(z.string().max(120)).max(6),
-  differences: z.array(z.string().max(120)).max(6),
-  rationale: z.string().min(5).max(300),
-});
-
-const verificationQuestionsResponseSchema = z.object({
-  questions: z
-    .array(
-      z.object({
-        id: z.string().min(1).max(40),
-        prompt: z.string().min(10).max(260),
-        focusArea: z.string().min(2).max(60),
-      })
-    )
-    .min(1)
-    .max(3),
-});
-
-const verificationEvaluationResponseSchema = z.object({
-  recommendation: z.enum(["likely_owner", "uncertain", "mismatch"]),
-  confidenceBand: z.enum(["high", "medium", "low"]),
-  matchRatio: z.number().min(0).max(1),
-  insufficientEvidence: z.boolean().optional(),
-  reviewerSummary: z.string().min(5).max(400),
-});
 
 export interface GeminiRequestOptionsLike {
   timeout_ms?: number;
@@ -109,128 +71,20 @@ export interface GeminiCallMeta {
   primaryFailureReason?: string;
 }
 
-interface ErrorClassification {
-  transient: boolean;
-  quotaExhausted: boolean;
-  rateLimited: boolean;
-  modelUnavailable: boolean;
-  authFailure: boolean;
-  reason: string;
-}
-
-function classifyError(err: unknown): ErrorClassification {
-  const msg = err instanceof Error ? err.message : String(err);
-  const lower = msg.toLowerCase();
-  const status = (err as { status?: number })?.status;
-
-  if (
-    status === 401 ||
-    status === 403 ||
-    lower.includes("api key") ||
-    lower.includes("unauthorized") ||
-    lower.includes("permission")
-  ) {
-    return {
-      transient: false,
-      quotaExhausted: false,
-      rateLimited: false,
-      modelUnavailable: false,
-      authFailure: true,
-      reason: "Gemini authentication failed or credentials are invalid.",
-    };
-  }
-
-  if (
-    status === 404 ||
-    lower.includes("not found") ||
-    (lower.includes("model") && lower.includes("not supported"))
-  ) {
-    return {
-      transient: false,
-      quotaExhausted: false,
-      rateLimited: false,
-      modelUnavailable: true,
-      authFailure: false,
-      reason: "Requested Gemini model is unavailable.",
-    };
-  }
-
-  const isDailyQuota =
-    lower.includes("per day") ||
-    lower.includes("free tier") ||
-    lower.includes("quota") ||
-    /retry in \d+[hm]/i.test(msg);
-
-  if (status === 429 || lower.includes("rate limit") || isDailyQuota) {
-    return {
-      transient: !isDailyQuota,
-      quotaExhausted: isDailyQuota,
-      rateLimited: true,
-      modelUnavailable: false,
-      authFailure: false,
-      reason: isDailyQuota
-        ? "Daily Free Tier quota exhausted for model."
-        : "Gemini rate limit (429) reached.",
-    };
-  }
-
-  if (
-    status === 500 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    lower.includes("timeout") ||
-    lower.includes("abort") ||
-    lower.includes("econnreset") ||
-    lower.includes("fetch failed")
-  ) {
-    return {
-      transient: true,
-      quotaExhausted: false,
-      rateLimited: false,
-      modelUnavailable: false,
-      authFailure: false,
-      reason: lower.includes("timeout") || lower.includes("abort")
-        ? "Gemini request timed out."
-        : "Gemini transient server or network error.",
-    };
-  }
-
-  return {
-    transient: false,
-    quotaExhausted: false,
-    rateLimited: false,
-    modelUnavailable: false,
-    authFailure: false,
-    reason: "Gemini request could not be completed.",
-  };
-}
-
-function logSanitizedGeminiError(
-  model: string,
-  err: unknown,
-  latencyMs: number,
-  reason: string
-) {
-  const status = (err as { status?: number })?.status ?? "none";
-  const name = err instanceof Error ? err.name : "UnknownError";
-  // Strictly log operational metadata only (never API keys, user text, or images)
-  console.error(
-    `[FindBack AI][Gemini] model=${model} status=${status} error=${name} latencyMs=${latencyMs} reason="${reason}"`
-  );
-}
-
-async function sleep(ms: number) {
+async function sleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Centralized server-side Google Gemini API provider using @google/genai Interactions API
+ * with bounded retries, model cooldown circuit breaking, shared request deadlines, and Zod validation.
+ */
 export class GeminiProvider {
   private readonly apiKey: string;
   private readonly primaryModel: string;
   private readonly fallbackModel: string;
   private readonly clientOverride?: GeminiClientLike;
-  private cachedHealth: { status: GeminiHealthStatus; expiresAt: number } | null =
-    null;
+  private cachedHealth: { status: GeminiHealthStatus; expiresAt: number } | null = null;
   private readonly modelCooldownUntil = new Map<string, { until: number; reason: string }>();
 
   constructor(options?: {
@@ -258,18 +112,13 @@ export class GeminiProvider {
   private isModelInCooldown(model: string): string | null {
     const entry = this.modelCooldownUntil.get(model);
     if (!entry) return null;
-    if (Date.now() < entry.until) {
-      return entry.reason;
-    }
+    if (Date.now() < entry.until) return entry.reason;
     this.modelCooldownUntil.delete(model);
     return null;
   }
 
-  private setModelCooldown(model: string, durationMs: number, reason: string) {
-    this.modelCooldownUntil.set(model, {
-      until: Date.now() + durationMs,
-      reason,
-    });
+  private setModelCooldown(model: string, durationMs: number, reason: string): void {
+    this.modelCooldownUntil.set(model, { until: Date.now() + durationMs, reason });
   }
 
   private async runStructuredInteraction<T>(params: {
@@ -308,9 +157,7 @@ export class GeminiProvider {
         continue;
       }
 
-      const maxAttempts = 2;
-
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
         const callStart = Date.now();
         try {
           const remainingMs = params.deadlineAt
@@ -320,101 +167,66 @@ export class GeminiProvider {
             throw new Error("Shared request deadline budget exhausted.");
           }
           const timeoutMs = Math.min(params.timeoutMs ?? 15000, remainingMs);
-          const interactionPromise = client.interactions.create(
-            {
-              model,
-              input: params.input,
-              system_instruction: params.systemInstruction,
-              response_format: {
-                type: "text",
-                mime_type: "application/json",
-                schema: params.schema,
-              },
-              store: false,
-            },
-            {
-              timeout_ms: timeoutMs,
-              retries: { strategy: "none" },
-              fetchOptions: { signal: AbortSignal.timeout(timeoutMs) },
-            }
-          );
 
           const response = await Promise.race([
-            interactionPromise,
+            client.interactions.create(
+              {
+                model,
+                input: params.input,
+                system_instruction: params.systemInstruction,
+                response_format: {
+                  type: "text",
+                  mime_type: "application/json",
+                  schema: params.schema,
+                },
+                store: false,
+              },
+              {
+                timeout_ms: timeoutMs,
+                retries: { strategy: "none" },
+                fetchOptions: { signal: AbortSignal.timeout(timeoutMs) },
+              }
+            ),
             new Promise<never>((_, reject) =>
-              setTimeout(
-                () => reject(new Error("Gemini request timeout exceeded.")),
-                timeoutMs + 500
-              )
+              setTimeout(() => reject(new Error("Gemini request timeout exceeded.")), timeoutMs + 500)
             ),
           ]);
 
           const rawText = response?.output_text?.trim();
-          if (!rawText) {
-            throw new Error("Gemini returned an empty response.");
-          }
+          if (!rawText) throw new Error("Gemini returned an empty response.");
 
-          const parsedJson = JSON.parse(rawText);
-          const validated = params.validator.safeParse(parsedJson);
-          if (!validated.success) {
-            throw new Error("Gemini returned malformed JSON schema.");
-          }
+          const validated = params.validator.safeParse(JSON.parse(rawText));
+          if (!validated.success) throw new Error("Gemini returned malformed JSON schema.");
 
           return {
             data: validated.data,
-            meta: {
-              modelUsed: model,
-              usedFallback: isFallback,
-              primaryFailureReason,
-            },
+            meta: { modelUsed: model, usedFallback: isFallback, primaryFailureReason },
           };
         } catch (err) {
           lastError = err;
-          const info = classifyError(err);
-          logSanitizedGeminiError(
-            model,
-            err,
-            Date.now() - callStart,
-            info.reason
-          );
+          const info = classifyGeminiError(err);
+          logSanitizedGeminiError(model, err, Date.now() - callStart, info.reason);
+          if (!isFallback) primaryFailureReason = info.reason;
+          if (info.authFailure) throw new Error(info.reason);
 
-          if (!isFallback) {
-            primaryFailureReason = info.reason;
-          }
-
-          if (info.authFailure) {
-            throw new Error(info.reason);
-          }
-
-          // Daily quota exhausted or rate-limited with fallback available -> switch immediately
-          if (info.quotaExhausted) {
+          if (info.quotaExhausted || info.modelUnavailable) {
             this.setModelCooldown(model, 15 * 60 * 1000, info.reason);
             break;
           }
-
           if (info.rateLimited && hasFallbackRemaining) {
             this.setModelCooldown(model, 60 * 1000, info.reason);
             break;
           }
-
-          if (info.modelUnavailable) {
-            this.setModelCooldown(model, 15 * 60 * 1000, info.reason);
-            break;
-          }
-
-          if (info.transient && attempt < maxAttempts) {
-            const delayMs = 350 * Math.pow(2, attempt - 1);
-            await sleep(delayMs);
+          if (info.transient && attempt < 2) {
+            await sleep(350 * Math.pow(2, attempt - 1));
             continue;
           }
-
           break;
         }
       }
     }
 
-    const summary = classifyError(lastError);
-    throw new Error(summary.reason);
+    throw new Error(classifyGeminiError(lastError).reason);
   }
 
   getPassiveHealthStatus(): GeminiHealthStatus {
@@ -427,8 +239,7 @@ export class GeminiProvider {
         primaryModel: this.primaryModel,
         fallbackModel: this.fallbackModel,
         checkedAt: new Date().toISOString(),
-        message:
-          "GEMINI_API_KEY is not configured. Running in deterministic fallback mode.",
+        message: "GEMINI_API_KEY is not configured. Running in deterministic fallback mode.",
       };
     }
 
@@ -450,20 +261,7 @@ export class GeminiProvider {
   }
 
   async verifyModelHealth(force = false): Promise<GeminiHealthStatus> {
-    if (!this.isConfigured()) {
-      return {
-        configured: false,
-        generationReady: false,
-        verificationState: "unconfigured",
-        status: "unconfigured",
-        primaryModel: this.primaryModel,
-        fallbackModel: this.fallbackModel,
-        checkedAt: new Date().toISOString(),
-        message:
-          "GEMINI_API_KEY is not configured. Running in deterministic fallback mode.",
-      };
-    }
-
+    if (!this.isConfigured()) return this.getPassiveHealthStatus();
     if (!force && this.cachedHealth && Date.now() < this.cachedHealth.expiresAt) {
       return this.cachedHealth.status;
     }
@@ -471,13 +269,8 @@ export class GeminiProvider {
     try {
       const { meta } = await this.runStructuredInteraction({
         input: "Respond with ok=true to confirm generation readiness.",
-        systemInstruction:
-          "Return a compact JSON confirmation object with ok set to true.",
-        schema: {
-          type: "object",
-          properties: { ok: { type: "boolean" } },
-          required: ["ok"],
-        },
+        systemInstruction: "Return a compact JSON confirmation object with ok set to true.",
+        schema: { type: "object", properties: { ok: { type: "boolean" } }, required: ["ok"] },
         validator: z.object({ ok: z.boolean() }),
         timeoutMs: 9000,
       });
@@ -493,9 +286,7 @@ export class GeminiProvider {
         primaryError: meta.primaryFailureReason,
         checkedAt: new Date().toISOString(),
         message: meta.usedFallback
-          ? `Primary model (${this.primaryModel}) unavailable (${
-              meta.primaryFailureReason || "rate limit"
-            }); verified via fallback (${meta.modelUsed}).`
+          ? `Primary model (${this.primaryModel}) unavailable (${meta.primaryFailureReason || "rate limit"}); verified via fallback (${meta.modelUsed}).`
           : `Live generation verified (${meta.modelUsed}).`,
       };
       this.cachedHealth = { status, expiresAt: Date.now() + 3 * 60 * 1000 };
@@ -554,15 +345,8 @@ export class GeminiProvider {
     ];
 
     if (params.imageBase64 && params.imageMimeType) {
-      const opt = await optimizeImageForGemini(
-        params.imageBase64,
-        params.imageMimeType
-      );
-      input.push({
-        type: "image",
-        data: opt.dataBase64,
-        mime_type: opt.mimeType,
-      });
+      const opt = await optimizeImageForGemini(params.imageBase64, params.imageMimeType);
+      input.push({ type: "image", data: opt.dataBase64, mime_type: opt.mimeType });
     }
 
     const { data, meta } = await this.runStructuredInteraction({
@@ -574,15 +358,7 @@ export class GeminiProvider {
         properties: {
           normalizedCategory: {
             type: "string",
-            enum: [
-              "electronics",
-              "id_cards_documents",
-              "wallets_bags",
-              "keys",
-              "books_stationery",
-              "accessories_clothing",
-              "other",
-            ],
+            enum: ["electronics", "id_cards_documents", "wallets_bags", "keys", "books_stationery", "accessories_clothing", "other"],
           },
           objectType: { type: "string" },
           primaryColors: { type: "array", items: { type: "string" } },
@@ -592,16 +368,7 @@ export class GeminiProvider {
           suggestedSensitive: { type: "boolean" },
           summary: { type: "string" },
         },
-        required: [
-          "normalizedCategory",
-          "objectType",
-          "primaryColors",
-          "brand",
-          "material",
-          "distinguishingCues",
-          "suggestedSensitive",
-          "summary",
-        ],
+        required: ["normalizedCategory", "objectType", "primaryColors", "brand", "material", "distinguishingCues", "suggestedSensitive", "summary"],
       },
       validator: itemExtractionResponseSchema,
       timeoutMs: params.imageBase64 ? 14000 : 10000,
@@ -609,12 +376,7 @@ export class GeminiProvider {
     });
 
     return {
-      attributes: {
-        ...data,
-        source: "gemini",
-        modelUsed: meta.modelUsed,
-        analyzedAt: new Date().toISOString(),
-      },
+      attributes: { ...data, source: "gemini", modelUsed: meta.modelUsed, analyzedAt: new Date().toISOString() },
       meta,
     };
   }
@@ -627,11 +389,7 @@ export class GeminiProvider {
     lostItemName: string;
     foundItemName: string;
     deadlineAt?: number;
-  }): Promise<{
-    similarityScore: number;
-    rationale: string;
-    meta: GeminiCallMeta;
-  }> {
+  }): Promise<{ similarityScore: number; rationale: string; meta: GeminiCallMeta }> {
     const [optLost, optFound] = await Promise.all([
       optimizeImageForGemini(params.lostImageBase64, params.lostImageMimeType),
       optimizeImageForGemini(params.foundImageBase64, params.foundImageMimeType),
@@ -649,16 +407,8 @@ export class GeminiProvider {
             80
           )}". Return similarityScore from 0.0 to 1.0.`,
         },
-        {
-          type: "image",
-          data: optLost.dataBase64,
-          mime_type: optLost.mimeType,
-        },
-        {
-          type: "image",
-          data: optFound.dataBase64,
-          mime_type: optFound.mimeType,
-        },
+        { type: "image", data: optLost.dataBase64, mime_type: optLost.mimeType },
+        { type: "image", data: optFound.dataBase64, mime_type: optFound.mimeType },
       ],
       systemInstruction:
         "You are the FindBack Match Detective visual comparator. Compare object shape, color, brand markings, and visible wear objectively. NEVER quote personal names, ID numbers, addresses, barcodes, serial numbers, or text printed on cards/documents in rationale.",
@@ -670,23 +420,14 @@ export class GeminiProvider {
           differences: { type: "array", items: { type: "string" } },
           rationale: { type: "string" },
         },
-        required: [
-          "similarityScore",
-          "matchingVisualCues",
-          "differences",
-          "rationale",
-        ],
+        required: ["similarityScore", "matchingVisualCues", "differences", "rationale"],
       },
       validator: visualComparisonResponseSchema,
       timeoutMs: 14000,
       deadlineAt: params.deadlineAt,
     });
 
-    return {
-      similarityScore: Number(data.similarityScore.toFixed(4)),
-      rationale: data.rationale,
-      meta,
-    };
+    return { similarityScore: Number(data.similarityScore.toFixed(4)), rationale: data.rationale, meta };
   }
 
   async generateVerificationQuestions(
@@ -698,10 +439,7 @@ export class GeminiProvider {
       `Item: ${sanitizeUntrustedText(foundReport.itemName, 100)}`,
       `Category: ${foundReport.category}`,
       `Public Description: ${sanitizeUntrustedText(foundReport.description, 800)}`,
-      `Private Distinguishing Evidence: ${sanitizeUntrustedText(
-        foundReport.privateCharacteristics,
-        800
-      )}`,
+      `Private Distinguishing Evidence: ${sanitizeUntrustedText(foundReport.privateCharacteristics, 800)}`,
       "</user_report_data>",
     ].join("\n");
 
@@ -716,11 +454,7 @@ export class GeminiProvider {
             type: "array",
             items: {
               type: "object",
-              properties: {
-                id: { type: "string" },
-                prompt: { type: "string" },
-                focusArea: { type: "string" },
-              },
+              properties: { id: { type: "string" }, prompt: { type: "string" }, focusArea: { type: "string" } },
               required: ["id", "prompt", "focusArea"],
             },
           },
@@ -732,68 +466,7 @@ export class GeminiProvider {
       deadlineAt,
     });
 
-    // Guarantee unique question IDs and reject prompts OR focusArea values that leak private evidence tokens
-    const SAFE_FOCUS_AREAS = [
-      "Distinguishing physical markings",
-      "Accessories or contents",
-      "Surface wear or customization",
-      "Label or interior characteristics",
-      "Personal item context",
-    ] as const;
-
-    const SAFE_TEMPLATES = [
-      "Describe any unique physical markings, stickers, engravings, or surface additions on this item and their exact position.",
-      "What specific accessories, attachments, or enclosed contents belong with this item?",
-      "Describe any noticeable wear, scratches, or custom details present on this item.",
-      "Share any subtle interior labels, tags, or non-public identifying features that distinguish this item.",
-      "Provide any additional non-public context about the item's condition or accompanying pieces.",
-    ] as const;
-
-    const STOP_WORDS = new Set([
-      "the", "and", "for", "with", "that", "this", "from", "inside", "near", "item", "your",
-    ]);
-
-    const publicWords = new Set(
-      `${foundReport.itemName} ${foundReport.description} ${foundReport.color} ${foundReport.brand}`
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 3)
-    );
-    const secretWords = new Set(
-      foundReport.privateCharacteristics
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 3 && !STOP_WORDS.has(w) && !publicWords.has(w))
-    );
-
-    const hasLeakedToken = (text: string): boolean => {
-      const tokens = text
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter((w) => w.length >= 3);
-      return tokens.some((tok) => secretWords.has(tok));
-    };
-
-    const sanitizedQuestions = data.questions.map((q, idx) => {
-      const promptLeaks = hasLeakedToken(q.prompt);
-      const focusLeaks = hasLeakedToken(q.focusArea);
-      const safeFocus = focusLeaks
-        ? SAFE_FOCUS_AREAS[idx % SAFE_FOCUS_AREAS.length]
-        : sanitizeUntrustedText(q.focusArea, 60) ||
-          SAFE_FOCUS_AREAS[idx % SAFE_FOCUS_AREAS.length];
-
-      const safePrompt = promptLeaks
-        ? SAFE_TEMPLATES[idx % SAFE_TEMPLATES.length]
-        : sanitizeUntrustedText(q.prompt, 260);
-
-      return {
-        id: `q_${idx + 1}_${crypto.randomUUID().slice(0, 6)}`,
-        prompt: safePrompt,
-        focusArea: safeFocus,
-      };
-    });
-
-    return { questions: sanitizedQuestions, meta };
+    return { questions: sanitizeGeneratedQuestions(data.questions, foundReport), meta };
   }
 
   async evaluateVerificationAnswers(params: {
@@ -804,12 +477,8 @@ export class GeminiProvider {
   }): Promise<{ evaluation: VerificationEvaluation; meta: GeminiCallMeta }> {
     const qaLines = params.questions
       .map((q) => {
-        const ans =
-          params.answers.find((a) => a.questionId === q.id)?.answer || "";
-        return `Q (${q.id}): ${q.prompt}\nClaimant Answer: ${sanitizeUntrustedText(
-          ans,
-          400
-        )}`;
+        const ans = params.answers.find((a) => a.questionId === q.id)?.answer || "";
+        return `Q (${q.id}): ${q.prompt}\nClaimant Answer: ${sanitizeUntrustedText(ans, 400)}`;
       })
       .join("\n\n");
 
@@ -817,10 +486,7 @@ export class GeminiProvider {
       "<user_report_data>",
       `Item: ${sanitizeUntrustedText(params.foundReport.itemName, 100)}`,
       `Public Description: ${sanitizeUntrustedText(params.foundReport.description, 500)}`,
-      `Authorized Private Evidence: ${sanitizeUntrustedText(
-        params.foundReport.privateCharacteristics,
-        800
-      )}`,
+      `Authorized Private Evidence: ${sanitizeUntrustedText(params.foundReport.privateCharacteristics, 800)}`,
       `Claimant Q&A:\n${qaLines}`,
       "</user_report_data>",
     ].join("\n\n");
@@ -832,24 +498,13 @@ export class GeminiProvider {
       schema: {
         type: "object",
         properties: {
-          recommendation: {
-            type: "string",
-            enum: ["likely_owner", "uncertain", "mismatch"],
-          },
-          confidenceBand: {
-            type: "string",
-            enum: ["high", "medium", "low"],
-          },
+          recommendation: { type: "string", enum: ["likely_owner", "uncertain", "mismatch"] },
+          confidenceBand: { type: "string", enum: ["high", "medium", "low"] },
           matchRatio: { type: "number" },
           insufficientEvidence: { type: "boolean" },
           reviewerSummary: { type: "string" },
         },
-        required: [
-          "recommendation",
-          "confidenceBand",
-          "matchRatio",
-          "reviewerSummary",
-        ],
+        required: ["recommendation", "confidenceBand", "matchRatio", "reviewerSummary"],
       },
       validator: verificationEvaluationResponseSchema,
       timeoutMs: 11000,
@@ -857,11 +512,7 @@ export class GeminiProvider {
     });
 
     return {
-      evaluation: {
-        ...data,
-        evaluatedBy: "gemini",
-        evaluatedAt: new Date().toISOString(),
-      },
+      evaluation: { ...data, evaluatedBy: "gemini", evaluatedAt: new Date().toISOString() },
       meta,
     };
   }
@@ -871,8 +522,6 @@ let cachedProvider: GeminiProvider | null = null;
 
 export function getGeminiProvider(override?: GeminiProvider): GeminiProvider {
   if (override) return override;
-  if (!cachedProvider) {
-    cachedProvider = new GeminiProvider();
-  }
+  if (!cachedProvider) cachedProvider = new GeminiProvider();
   return cachedProvider;
 }

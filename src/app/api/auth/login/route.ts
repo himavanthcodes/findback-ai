@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { parseJsonBody } from "@/lib/api-helpers";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { verifyPassword } from "@/lib/auth/password";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
@@ -25,20 +26,8 @@ export async function POST(req: Request) {
     );
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
-  }
-
-  const parsed = loginSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json(
-      { error: parsed.error.issues[0]?.message || "Invalid credentials." },
-      { status: 400 }
-    );
-  }
+  const parsed = await parseJsonBody(req, loginSchema, "Invalid credentials.");
+  if (!parsed.ok) return parsed.response;
 
   const storage = getStorage();
   await ensureDemoUsersSeeded(storage);

@@ -1,9 +1,16 @@
 # FindBack AI — Project Status
 
 **Last Updated:** 2026-12-10  
-**Current Phase:** Master Prompt 5 — Independent Source Audit Corrections Verified & Deployed
+**Current Phase:** Master Prompt 6 — Code Quality Optimization & Final Testing Complete
 
 ## Completed Milestones
+
+- [x] **Master Prompt 6 — Code Quality Optimization & Expanded Coverage:**
+  - Centralized API guard, JSON validation, image upload validation/optimization, and domain error mapping in `src/lib/api-helpers.ts`, eliminating duplicated boilerplate across 10 API routes.
+  - Extracted shared storage transaction invariants (`src/lib/storage/transaction-logic.ts`) and decoupled REST transport (`src/lib/storage/firestore-client.ts`) from `LocalJsonStorageAdapter` and `FirestoreStorageAdapter`.
+  - Separated Gemini Zod response schemas, error classification, sanitized diagnostic logging, and non-leaking question fallback builders into `src/lib/ai/gemini-schemas.ts`.
+  - Modularized report edit/withdraw/archive/delete workflows into `src/lib/agents/report-lifecycle.ts`, decomposed `runMatchDetectiveAgent` helpers cleanly in `src/lib/agents/match-detective.ts`, and extracted client-side image compression (`src/lib/client-image.ts`) plus modal components (`src/components/reports/EditReportDialog.tsx`, `src/components/reports/DeleteReportDialog.tsx`).
+  - Added `tests/unit/api-helpers-and-transactions.test.ts` (9 unit tests covering API guards/error mapping, stale concurrent verification guards, demo cohort isolation, reopened statuses, and Gemini error classification).
 
 - [x] **Master Prompt 5 P0–P2 — Independent Source Audit Corrections:**
   - Enforced atomic `expectedAttemptCount` & non-terminal status checks inside `finalizeVerificationEvaluationAtomic` on both `LocalJsonStorageAdapter` and `FirestoreStorageAdapter` so out-of-order concurrent evaluations cannot overwrite newer attempts or closed claims.
@@ -55,10 +62,10 @@
 - `pnpm install --frozen-lockfile`: **Passed** (verified locally and in isolated clean checkout).
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors).
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings).
-- `pnpm test` (`vitest run`): **50 passed | 1 skipped (live Firestore test gated by env)** across 8+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 14, `api-routes-privacy.test.ts` 2).
-- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`12.50s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
+- `pnpm test` (`vitest run`): **59 passed | 1 skipped (live Firestore test gated by env)** across 9+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `api-helpers-and-transactions.test.ts` 9, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 14, `api-routes-privacy.test.ts` 2).
+- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`15.59s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
 - `pnpm build` & `VERCEL=1 pnpm build`: **Passed** (all routes compiled cleanly).
-- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`4.9s` using Playwright managed Chromium).
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`8.0s` using Playwright managed Chromium).
 - `axe-core` WCAG 2.2 AA audit across all 9 pages: **0 violations** (after upgrading primary teal buttons/nav active pills to `#0f766e`).
 
 ## Known Blockers & Limitations

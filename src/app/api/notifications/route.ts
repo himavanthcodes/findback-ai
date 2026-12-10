@@ -1,27 +1,31 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { verifySameOrigin } from "@/lib/auth/csrf";
-import { getAuthenticatedUser } from "@/lib/auth/session";
+import {
+  parseJsonBody,
+  requireAuthenticatedUser,
+  requireMutatingAuth,
+} from "@/lib/api-helpers";
 import { sameDemoCohort } from "@/lib/sanitize";
-import { getStorage } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const storage = getStorage();
-  const user = await getAuthenticatedUser(storage);
-  if (!user) {
-    return NextResponse.json(
-      { error: "Authentication required." },
-      { status: 401 }
-    );
-  }
+  const auth = await requireAuthenticatedUser();
+  if (!auth.ok) return auth.response;
 
-  const allNotifications = await storage.listNotificationsForUser(user.id);
+  const allNotifications = await auth.storage.listNotificationsForUser(
+    auth.user.id
+  );
   const notifications = allNotifications.filter((n) =>
     sameDemoCohort(
-      { isDemo: user.isDemo, demoWorkspaceId: user.demoWorkspaceId },
-      { isDemo: n.isDemo ?? user.isDemo, demoWorkspaceId: n.demoWorkspaceId }
+      {
+        isDemo: auth.user.isDemo,
+        demoWorkspaceId: auth.user.demoWorkspaceId,
+      },
+      {
+        isDemo: n.isDemo ?? auth.user.isDemo,
+        demoWorkspaceId: n.demoWorkspaceId,
+      }
     )
   );
   const unreadCount = notifications.filter((n) => !n.read).length;
@@ -35,45 +39,27 @@ const patchSchema = z.object({
 });
 
 export async function PATCH(req: Request) {
-  const csrfErr = verifySameOrigin(req);
-  if (csrfErr) return csrfErr;
+  const auth = await requireMutatingAuth(req);
+  if (!auth.ok) return auth.response;
 
-  const storage = getStorage();
-  const user = await getAuthenticatedUser(storage);
-  if (!user) {
-    return NextResponse.json(
-      { error: "Authentication required." },
-      { status: 401 }
-    );
-  }
-
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
-  }
-
-  const parsed = patchSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json({ error: "Invalid request." }, { status: 400 });
-  }
+  const parsed = await parseJsonBody(req, patchSchema, "Invalid request.");
+  if (!parsed.ok) return parsed.response;
 
   if (parsed.data.markAll) {
-    const marked = await storage.markAllNotificationsRead(
-      user.id,
-      Boolean(user.isDemo),
-      user.demoWorkspaceId
+    const marked = await auth.storage.markAllNotificationsRead(
+      auth.user.id,
+      Boolean(auth.user.isDemo),
+      auth.user.demoWorkspaceId
     );
     return NextResponse.json({ ok: true, markedCount: marked });
   }
 
   if (parsed.data.id) {
-    const updated = await storage.markNotificationRead(
+    const updated = await auth.storage.markNotificationRead(
       parsed.data.id,
-      user.id,
-      Boolean(user.isDemo),
-      user.demoWorkspaceId
+      auth.user.id,
+      Boolean(auth.user.isDemo),
+      auth.user.demoWorkspaceId
     );
     if (!updated) {
       return NextResponse.json(

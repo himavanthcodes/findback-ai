@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { parseJsonBody } from "@/lib/api-helpers";
 import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import {
@@ -29,17 +30,8 @@ export async function POST(req: Request) {
     );
   }
 
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return NextResponse.json({ error: "Invalid JSON payload." }, { status: 400 });
-  }
-
-  const parsed = demoSchema.safeParse(body);
-  if (!parsed.success) {
-    return NextResponse.json({ error: "Invalid demo account email." }, { status: 400 });
-  }
+  const parsed = await parseJsonBody(req, demoSchema, "Invalid demo account email.");
+  if (!parsed.ok) return parsed.response;
 
   const storage = getStorage();
   await ensureDemoUsersSeeded(storage);

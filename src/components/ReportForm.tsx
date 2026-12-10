@@ -11,6 +11,10 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import {
+  readAndCompressImageFile,
+  type ClientPreparedImage,
+} from "@/lib/client-image";
 import { CATEGORY_LABELS } from "@/lib/config";
 import type { ItemCategory, ReportType, SanitizedReport } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
@@ -44,12 +48,7 @@ export function ReportForm({ mode }: ReportFormProps) {
   const [isSensitiveDocument, setIsSensitiveDocument] = useState(false);
   const [sensitivityTouched, setSensitivityTouched] = useState(false);
 
-  const [imageData, setImageData] = useState<{
-    mimeType: "image/jpeg" | "image/png" | "image/webp";
-    dataBase64: string;
-    previewUrl: string;
-    fileName: string;
-  } | null>(null);
+  const [imageData, setImageData] = useState<ClientPreparedImage | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -60,72 +59,19 @@ export function ReportForm({ mode }: ReportFormProps) {
 
   // Default sensitive toggle handled directly in category onChange handler
 
-  function handleImageSelect(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handleImageSelect(e: React.ChangeEvent<HTMLInputElement>) {
     setError(null);
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const allowed = ["image/jpeg", "image/png", "image/webp"];
-    if (!allowed.includes(file.type)) {
-      setError("Please upload a JPEG, PNG, or WebP photograph.");
-      return;
+    try {
+      const prepared = await readAndCompressImageFile(file);
+      setImageData(prepared);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Unable to read image file."
+      );
     }
-    if (file.size > 4 * 1024 * 1024) {
-      setError("Photograph must be 4 MB or smaller.");
-      return;
-    }
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || "");
-      const img = new Image();
-      img.onload = () => {
-        const maxDim = 1024;
-        let width = img.naturalWidth || maxDim;
-        let height = img.naturalHeight || maxDim;
-        if (width > maxDim || height > maxDim) {
-          const scale = Math.min(maxDim / width, maxDim / height);
-          width = Math.max(1, Math.round(width * scale));
-          height = Math.max(1, Math.round(height * scale));
-        }
-
-        const canvas = document.createElement("canvas");
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext("2d");
-        if (ctx && (file.size > 200 * 1024 || width !== img.naturalWidth)) {
-          ctx.drawImage(img, 0, 0, width, height);
-          const compressedUrl = canvas.toDataURL("image/jpeg", 0.84);
-          const commaIdx = compressedUrl.indexOf(",");
-          if (commaIdx !== -1) {
-            setImageData({
-              mimeType: "image/jpeg",
-              dataBase64: compressedUrl.slice(commaIdx + 1),
-              previewUrl: compressedUrl,
-              fileName: file.name,
-            });
-            return;
-          }
-        }
-
-        const commaIdx = dataUrl.indexOf(",");
-        if (commaIdx === -1) {
-          setError("Unable to read image file.");
-          return;
-        }
-        setImageData({
-          mimeType: file.type as "image/jpeg" | "image/png" | "image/webp",
-          dataBase64: dataUrl.slice(commaIdx + 1),
-          previewUrl: dataUrl,
-          fileName: file.name,
-        });
-      };
-      img.onerror = () => {
-        setError("Unable to decode selected image.");
-      };
-      img.src = dataUrl;
-    };
-    reader.readAsDataURL(file);
   }
 
   async function handleSubmit(e: React.FormEvent) {

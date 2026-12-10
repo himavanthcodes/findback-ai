@@ -35,6 +35,210 @@ const INELIGIBLE_REPORT_STATUSES = new Set([
   "rejected",
 ]);
 
+interface VisualEvaluationResult {
+  imageSimilarity: number | null;
+  imageRationale?: string;
+  aiVisualComparisonUsed: boolean;
+  imageComparisonStatus: ImageComparisonStatus;
+  imageComparisonNote: string;
+  usedGeminiCall: boolean;
+}
+
+function selectRankedCandidates(
+  sourceReport: ReportRecord,
+  allCandidates: ReportRecord[]
+) {
+  const compatible = allCandidates.filter((candidate) => {
+    if (candidate.userId === sourceReport.userId) return false;
+    if (
+      !sameDemoCohort(
+        {
+          isDemo: sourceReport.isDemo,
+          demoWorkspaceId: sourceReport.demoWorkspaceId,
+        },
+        {
+          isDemo: candidate.isDemo,
+          demoWorkspaceId: candidate.demoWorkspaceId,
+        }
+      )
+    ) {
+      return false;
+    }
+    if (candidate.isArchived || INELIGIBLE_REPORT_STATUSES.has(candidate.status)) {
+      return false;
+    }
+    return areCategoriesCompatible(sourceReport.category, candidate.category);
+  });
+
+  return compatible
+    .map((candidate) => {
+      const lostReport = sourceReport.type === "lost" ? sourceReport : candidate;
+      const foundReport =
+        sourceReport.type === "found" ? sourceReport : candidate;
+      const prelim = computeMatchScore({
+        lostReport,
+        foundReport,
+        imageSimilarity: null,
+      });
+      return { candidate, lostReport, foundReport, prelim };
+    })
+    .sort((a, b) => b.prelim.overallScore - a.prelim.overallScore)
+    .slice(0, 25);
+}
+
+async function evaluatePairVisualSimilarity(params: {
+  lostReport: ReportRecord;
+  foundReport: ReportRecord;
+  prelimScore: number;
+  aiVisualComparisons: number;
+  deadlineAt?: number;
+  storage: StorageAdapter;
+  gemini: GeminiProvider;
+}): Promise<VisualEvaluationResult> {
+  const {
+    lostReport,
+    foundReport,
+    prelimScore,
+    aiVisualComparisons,
+    deadlineAt,
+    storage,
+    gemini,
+  } = params;
+
+  const baseFailure = (
+    status: ImageComparisonStatus,
+    note: string
+  ): VisualEvaluationResult => ({
+    imageSimilarity: null,
+    aiVisualComparisonUsed: false,
+    imageComparisonStatus: status,
+    imageComparisonNote: note,
+    usedGeminiCall: false,
+  });
+
+  if (!lostReport.imageId || !foundReport.imageId) {
+    return baseFailure(
+      "missing_photo",
+      "At least one report does not include an uploaded photo."
+    );
+  }
+  if (!gemini.isConfigured()) {
+    return baseFailure(
+      "ai_unavailable",
+      "Both reports have photos, but Gemini API credentials are not configured."
+    );
+  }
+  if (prelimScore < 0.25) {
+    return baseFailure(
+      "skipped_low_text",
+      "Both reports have photos, but text/location/time pre-filter fell below comparison threshold."
+    );
+  }
+  if (deadlineAt && Date.now() >= deadlineAt - 2500) {
+    return baseFailure(
+      "ai_unavailable",
+      "Skipped visual comparison to preserve serverless request deadline budget; retry analysis if needed."
+    );
+  }
+  if (aiVisualComparisons >= MAX_AI_VISUAL_COMPARISONS_PER_RUN) {
+    return baseFailure(
+      "ai_unavailable",
+      "Skipped image comparison due to per-submission visual call budget."
+    );
+  }
+
+  const [lostImg, foundImg] = await Promise.all([
+    storage.getImageById(lostReport.imageId),
+    storage.getImageById(foundReport.imageId),
+  ]);
+  if (!lostImg || !foundImg) {
+    return baseFailure(
+      "missing_photo",
+      "At least one report does not include an uploaded photo."
+    );
+  }
+
+  try {
+    const visual = await gemini.compareItemImages({
+      lostImageBase64: lostImg.dataBase64,
+      lostImageMimeType: lostImg.mimeType,
+      foundImageBase64: foundImg.dataBase64,
+      foundImageMimeType: foundImg.mimeType,
+      lostItemName: lostReport.itemName,
+      foundItemName: foundReport.itemName,
+      deadlineAt,
+    });
+    return {
+      imageSimilarity: visual.similarityScore,
+      imageRationale: visual.rationale,
+      aiVisualComparisonUsed: true,
+      imageComparisonStatus: "completed",
+      imageComparisonNote: `Visual comparison completed (${visual.meta.modelUsed}).`,
+      usedGeminiCall: true,
+    };
+  } catch (err) {
+    return baseFailure(
+      "ai_unavailable",
+      err instanceof Error
+        ? `Both reports have photos, but Gemini visual comparison failed (${err.message}).`
+        : "Both reports have photos, but Gemini visual comparison failed."
+    );
+  }
+}
+
+async function reconcileUnvisitedMatches(params: {
+  sourceReport: ReportRecord;
+  processedMatchIds: Set<string>;
+  storage: StorageAdapter;
+  updatedMatches: MatchRecord[];
+  dismissedMatches: MatchRecord[];
+}): Promise<void> {
+  const {
+    sourceReport,
+    processedMatchIds,
+    storage,
+    updatedMatches,
+    dismissedMatches,
+  } = params;
+  const existingMatches = await storage.listMatchesByReportId(sourceReport.id);
+
+  for (const existing of existingMatches) {
+    if (
+      processedMatchIds.has(existing.id) ||
+      PROTECTED_MATCH_STATUSES.has(existing.status) ||
+      existing.status === "dismissed"
+    ) {
+      continue;
+    }
+
+    const existingClaim = await storage.getClaimByMatchId(existing.id);
+    if (existingClaim) continue;
+
+    const otherId =
+      existing.lostReportId === sourceReport.id
+        ? existing.foundReportId
+        : existing.lostReportId;
+    const otherReport = await storage.getReportById(otherId);
+    const stillCompatible =
+      otherReport &&
+      !otherReport.isArchived &&
+      !INELIGIBLE_REPORT_STATUSES.has(otherReport.status) &&
+      areCategoriesCompatible(sourceReport.category, otherReport.category);
+
+    if (!stillCompatible) {
+      const dismissed = await storage.updateMatch(existing.id, {
+        status: "dismissed",
+        explanation:
+          "Match dismissed because the items are no longer compatible after report updates.",
+      });
+      if (dismissed) {
+        updatedMatches.push(dismissed);
+        dismissedMatches.push(dismissed);
+      }
+    }
+  }
+}
+
 /**
  * Agent 2 — Match Detective Agent
  * Pre-filters and ranks compatible opposite-type candidates before invoking Gemini image comparison,
@@ -105,45 +309,7 @@ export async function runMatchDetectiveAgent(params: {
     limit: 200,
   });
 
-  // Filter incompatible, archived, demo-mismatched, or inactive candidates before any expensive AI request
-  const compatible = allCandidates.filter((candidate) => {
-    if (candidate.userId === sourceReport.userId) return false;
-    if (
-      !sameDemoCohort(
-        {
-          isDemo: sourceReport.isDemo,
-          demoWorkspaceId: sourceReport.demoWorkspaceId,
-        },
-        {
-          isDemo: candidate.isDemo,
-          demoWorkspaceId: candidate.demoWorkspaceId,
-        }
-      )
-    ) {
-      return false;
-    }
-    if (candidate.isArchived || INELIGIBLE_REPORT_STATUSES.has(candidate.status)) {
-      return false;
-    }
-    return areCategoriesCompatible(sourceReport.category, candidate.category);
-  });
-
-  // Prioritize strongest candidates by preliminary deterministic score
-  const rankedCandidates = compatible
-    .map((candidate) => {
-      const lostReport = sourceReport.type === "lost" ? sourceReport : candidate;
-      const foundReport =
-        sourceReport.type === "found" ? sourceReport : candidate;
-      const prelim = computeMatchScore({
-        lostReport,
-        foundReport,
-        imageSimilarity: null,
-      });
-      return { candidate, lostReport, foundReport, prelim };
-    })
-    .sort((a, b) => b.prelim.overallScore - a.prelim.overallScore)
-    .slice(0, 25);
-
+  const rankedCandidates = selectRankedCandidates(sourceReport, allCandidates);
   const createdMatches: MatchRecord[] = [];
   const updatedMatches: MatchRecord[] = [];
   const reactivatedMatches: MatchRecord[] = [];
@@ -156,21 +322,10 @@ export async function runMatchDetectiveAgent(params: {
       lostReport.id,
       foundReport.id
     );
-    if (existing) {
-      processedMatchIds.add(existing.id);
-    }
+    if (existing) processedMatchIds.add(existing.id);
 
-    if (existing && PROTECTED_MATCH_STATUSES.has(existing.status)) {
-      continue;
-    }
-
-    if (existing) {
-      const existingClaim = await storage.getClaimByMatchId(existing.id);
-      if (existingClaim) {
-        // Never dismiss or reactivate a match linked to an active or historical claim
-        continue;
-      }
-    }
+    if (existing && PROTECTED_MATCH_STATUSES.has(existing.status)) continue;
+    if (existing && (await storage.getClaimByMatchId(existing.id))) continue;
 
     const shouldRecalculate =
       Boolean(existing) &&
@@ -179,72 +334,18 @@ export async function runMatchDetectiveAgent(params: {
           !existing?.aiVisualComparisonUsed &&
           gemini.isConfigured()));
 
-    if (existing && !shouldRecalculate) {
-      continue;
-    }
+    if (existing && !shouldRecalculate) continue;
 
-    let imageSimilarity: number | null = null;
-    let imageRationale: string | undefined;
-    let aiVisualComparisonUsed = false;
-    let imageComparisonStatus: ImageComparisonStatus = "missing_photo";
-    let imageComparisonNote =
-      "At least one report does not include an uploaded photo.";
-
-    const bothHaveImages = Boolean(lostReport.imageId && foundReport.imageId);
-    const hasDeadlineHeadroom =
-      !deadlineAt || Date.now() < deadlineAt - 2500;
-
-    if (bothHaveImages) {
-      if (!gemini.isConfigured()) {
-        imageComparisonStatus = "ai_unavailable";
-        imageComparisonNote =
-          "Both reports have photos, but Gemini API credentials are not configured.";
-      } else if (prelim.overallScore < 0.25) {
-        imageComparisonStatus = "skipped_low_text";
-        imageComparisonNote =
-          "Both reports have photos, but text/location/time pre-filter fell below comparison threshold.";
-      } else if (!hasDeadlineHeadroom) {
-        imageComparisonStatus = "ai_unavailable";
-        imageComparisonNote =
-          "Skipped visual comparison to preserve serverless request deadline budget; retry analysis if needed.";
-      } else if (aiVisualComparisons >= MAX_AI_VISUAL_COMPARISONS_PER_RUN) {
-        imageComparisonStatus = "ai_unavailable";
-        imageComparisonNote =
-          "Skipped image comparison due to per-submission visual call budget.";
-      } else {
-        const [lostImg, foundImg] = await Promise.all([
-          storage.getImageById(lostReport.imageId!),
-          storage.getImageById(foundReport.imageId!),
-        ]);
-
-        if (lostImg && foundImg) {
-          try {
-            const visual = await gemini.compareItemImages({
-              lostImageBase64: lostImg.dataBase64,
-              lostImageMimeType: lostImg.mimeType,
-              foundImageBase64: foundImg.dataBase64,
-              foundImageMimeType: foundImg.mimeType,
-              lostItemName: lostReport.itemName,
-              foundItemName: foundReport.itemName,
-              deadlineAt,
-            });
-            imageSimilarity = visual.similarityScore;
-            imageRationale = visual.rationale;
-            aiVisualComparisonUsed = true;
-            aiVisualComparisons += 1;
-            imageComparisonStatus = "completed";
-            imageComparisonNote = `Visual comparison completed (${visual.meta.modelUsed}).`;
-          } catch (err) {
-            imageSimilarity = null;
-            imageComparisonStatus = "ai_unavailable";
-            imageComparisonNote =
-              err instanceof Error
-                ? `Both reports have photos, but Gemini visual comparison failed (${err.message}).`
-                : "Both reports have photos, but Gemini visual comparison failed.";
-          }
-        }
-      }
-    }
+    const visual = await evaluatePairVisualSimilarity({
+      lostReport,
+      foundReport,
+      prelimScore: prelim.overallScore,
+      aiVisualComparisons,
+      deadlineAt,
+      storage,
+      gemini,
+    });
+    if (visual.usedGeminiCall) aiVisualComparisons += 1;
 
     const hasSensitiveVisual =
       isReportEffectivelySensitive(lostReport) ||
@@ -253,8 +354,8 @@ export async function runMatchDetectiveAgent(params: {
     const finalScore = computeMatchScore({
       lostReport,
       foundReport,
-      imageSimilarity,
-      imageRationale: hasSensitiveVisual ? undefined : imageRationale,
+      imageSimilarity: visual.imageSimilarity,
+      imageRationale: hasSensitiveVisual ? undefined : visual.imageRationale,
     });
 
     if (existing) {
@@ -268,12 +369,12 @@ export async function runMatchDetectiveAgent(params: {
         explanation: belowThreshold
           ? `${finalScore.explanation} (Dismissed after edit/recalculation because score dropped below ${(cfg.matchThreshold * 100).toFixed(0)}% threshold.)`
           : finalScore.explanation,
-        aiVisualComparisonUsed,
-        imageComparisonStatus,
+        aiVisualComparisonUsed: visual.aiVisualComparisonUsed,
+        imageComparisonStatus: visual.imageComparisonStatus,
         imageComparisonNote:
-          hasSensitiveVisual && imageComparisonStatus === "completed"
+          hasSensitiveVisual && visual.imageComparisonStatus === "completed"
             ? "Visual comparison completed (protected item details hidden)."
-            : imageComparisonNote,
+            : visual.imageComparisonNote,
         disclaimer: finalScore.disclaimer,
         ...(belowThreshold
           ? { status: "dismissed" }
@@ -283,20 +384,16 @@ export async function runMatchDetectiveAgent(params: {
       });
       if (updated) {
         updatedMatches.push(updated);
-        if (updated.status === "dismissed") {
-          dismissedMatches.push(updated);
-        } else if (reactivated) {
-          reactivatedMatches.push(updated);
-        }
+        if (updated.status === "dismissed") dismissedMatches.push(updated);
+        else if (reactivated) reactivatedMatches.push(updated);
       }
       continue;
     }
 
     if (finalScore.overallScore >= cfg.matchThreshold) {
       const now = new Date().toISOString();
-      const canonicalMatchId = `match_${lostReport.id}__${foundReport.id}`;
-      const matchRecord: MatchRecord = {
-        id: canonicalMatchId,
+      const saved = await storage.createMatch({
+        id: `match_${lostReport.id}__${foundReport.id}`,
         lostReportId: lostReport.id,
         foundReportId: foundReport.id,
         lostUserId: lostReport.userId,
@@ -309,62 +406,28 @@ export async function runMatchDetectiveAgent(params: {
         factorScores: finalScore.factorScores,
         weightsUsed: finalScore.weightsUsed,
         explanation: finalScore.explanation,
-        aiVisualComparisonUsed,
-        imageComparisonStatus,
-        imageComparisonNote,
+        aiVisualComparisonUsed: visual.aiVisualComparisonUsed,
+        imageComparisonStatus: visual.imageComparisonStatus,
+        imageComparisonNote: visual.imageComparisonNote,
         disclaimer: finalScore.disclaimer,
         status: "potential_match",
         createdAt: now,
         updatedAt: now,
-      };
-      const saved = await storage.createMatch(matchRecord);
+      });
       createdMatches.push(saved);
     }
   }
 
-  // Reconcile any existing unvisited matches (e.g. categories became incompatible after edit)
   if (recalculateExisting) {
-    const existingMatches = await storage.listMatchesByReportId(sourceReport.id);
-    for (const existing of existingMatches) {
-      if (
-        processedMatchIds.has(existing.id) ||
-        PROTECTED_MATCH_STATUSES.has(existing.status) ||
-        existing.status === "dismissed"
-      ) {
-        continue;
-      }
-
-      const existingClaim = await storage.getClaimByMatchId(existing.id);
-      if (existingClaim) {
-        continue;
-      }
-
-      const otherId =
-        existing.lostReportId === sourceReport.id
-          ? existing.foundReportId
-          : existing.lostReportId;
-      const otherReport = await storage.getReportById(otherId);
-      const stillCompatible =
-        otherReport &&
-        !otherReport.isArchived &&
-        !INELIGIBLE_REPORT_STATUSES.has(otherReport.status) &&
-        areCategoriesCompatible(sourceReport.category, otherReport.category);
-
-      if (!stillCompatible) {
-        const dismissed = await storage.updateMatch(existing.id, {
-          status: "dismissed",
-          explanation:
-            "Match dismissed because the items are no longer compatible after report updates.",
-        });
-        if (dismissed) {
-          updatedMatches.push(dismissed);
-          dismissedMatches.push(dismissed);
-        }
-      }
-    }
+    await reconcileUnvisitedMatches({
+      sourceReport,
+      processedMatchIds,
+      storage,
+      updatedMatches,
+      dismissedMatches,
+    });
   }
 
-  // Reconcile report status if all matches became dismissed while report was "potential_match"
   if (dismissedMatches.length > 0 && sourceReport.status === "potential_match") {
     const remainingMatches = await storage.listMatchesByReportId(sourceReport.id);
     const hasActive = remainingMatches.some(

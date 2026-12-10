@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -17,9 +17,11 @@ import {
   Undo2,
 } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
+import { DeleteReportDialog } from "@/components/reports/DeleteReportDialog";
+import { EditReportDialog } from "@/components/reports/EditReportDialog";
 import { StatusBadge } from "@/components/StatusBadge";
 import { CATEGORY_LABELS, STATUS_LABELS } from "@/lib/config";
-import type { ItemCategory, SanitizedReport } from "@/lib/types";
+import type { SanitizedReport } from "@/lib/types";
 
 export default function MyReportsPage() {
   const { user, loading: authLoading, refreshAuth } = useAuth();
@@ -38,31 +40,10 @@ export default function MyReportsPage() {
   const [sortBy, setSortBy] = useState<"newest" | "oldest" | "status">("newest");
   const [showArchived, setShowArchived] = useState(false);
 
-  // Edit dialog state
-  const editDialogRef = useRef<HTMLDialogElement>(null);
-  const [editingReport, setEditingReport] = useState<SanitizedReport | null>(null);
-  const [editItemName, setEditItemName] = useState("");
-  const [editCategory, setEditCategory] = useState<ItemCategory>("electronics");
-  const [editColor, setEditColor] = useState("");
-  const [editBrand, setEditBrand] = useState("");
-  const [editLocation, setEditLocation] = useState("");
-  const [editDateTime, setEditDateTime] = useState("");
-  const [editDescription, setEditDescription] = useState("");
-  const [editAdditionalInfo, setEditAdditionalInfo] = useState("");
-  const [editPrivateClues, setEditPrivateClues] = useState("");
-  const [editHandover, setEditHandover] = useState("");
-  const [editSensitive, setEditSensitive] = useState(false);
-  const [editImageAction, setEditImageAction] = useState<
-    "keep" | "remove" | "replace"
-  >("keep");
-  const [editReplacementImg, setEditReplacementImg] = useState<{
-    mimeType: "image/jpeg" | "image/png" | "image/webp";
-    dataBase64: string;
-    fileName: string;
-  } | null>(null);
-
-  // Delete confirmation dialog state
-  const deleteDialogRef = useRef<HTMLDialogElement>(null);
+  // Active dialog targets
+  const [editingReport, setEditingReport] = useState<SanitizedReport | null>(
+    null
+  );
   const [deletingReport, setDeletingReport] = useState<SanitizedReport | null>(
     null
   );
@@ -169,83 +150,12 @@ export default function MyReportsPage() {
     }
   }
 
-  function openEditModal(report: SanitizedReport) {
-    setEditingReport(report);
-    setEditItemName(report.itemName);
-    setEditCategory(report.category);
-    setEditColor(report.color);
-    setEditBrand(report.brand);
-    setEditLocation(report.location);
-    const dt = new Date(report.eventDateTime);
-    dt.setMinutes(dt.getMinutes() - dt.getTimezoneOffset());
-    setEditDateTime(dt.toISOString().slice(0, 16));
-    setEditDescription(report.description);
-    setEditAdditionalInfo(report.additionalInfo || "");
-    setEditPrivateClues(report.privateCharacteristics || "");
-    setEditHandover(report.handoverInstructions || "");
-    setEditSensitive(report.isSensitiveDocument);
-    setEditImageAction("keep");
-    setEditReplacementImg(null);
-    editDialogRef.current?.showModal();
-  }
-
-  function handleReplacementPhoto(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) {
-      setError("Please choose a JPEG, PNG, or WebP image.");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const dataUrl = String(reader.result || "");
-      const idx = dataUrl.indexOf(",");
-      if (idx === -1) return;
-      setEditReplacementImg({
-        mimeType: file.type as "image/jpeg" | "image/png" | "image/webp",
-        dataBase64: dataUrl.slice(idx + 1),
-        fileName: file.name,
-      });
-      setEditImageAction("replace");
-    };
-    reader.readAsDataURL(file);
-  }
-
-  async function handleSaveEdit(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleSaveEdit(payload: Record<string, unknown>) {
     if (!editingReport) return;
     setBusyId(editingReport.id);
     setError(null);
     setFeedback(null);
     try {
-      const payload: Record<string, unknown> = {
-        action: "edit",
-        itemName: editItemName,
-        category: editCategory,
-        color: editColor,
-        brand: editBrand,
-        location: editLocation,
-        eventDateTime: new Date(editDateTime).toISOString(),
-        description: editDescription,
-        imageAction: editImageAction,
-        ...(editImageAction === "replace" && editReplacementImg
-          ? {
-              image: {
-                mimeType: editReplacementImg.mimeType,
-                dataBase64: editReplacementImg.dataBase64,
-              },
-            }
-          : {}),
-      };
-
-      if (editingReport.type === "lost") {
-        payload.additionalInfo = editAdditionalInfo;
-      } else {
-        payload.privateCharacteristics = editPrivateClues;
-        payload.handoverInstructions = editHandover;
-        payload.isSensitiveDocument = editSensitive;
-      }
-
       const res = await fetch(`/api/reports/${editingReport.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -256,7 +166,6 @@ export default function MyReportsPage() {
         setError(data.error || "Unable to save report edits.");
         return;
       }
-      editDialogRef.current?.close();
       setEditingReport(null);
       setFeedback(
         `Updated "${data.report.itemName}". ${
@@ -317,10 +226,9 @@ export default function MyReportsPage() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.error || "Unable to delete report.");
-        deleteDialogRef.current?.close();
+        setDeletingReport(null);
         return;
       }
-      deleteDialogRef.current?.close();
       setFeedback(
         `Deleted "${deletingReport.itemName}" and cleaned up ${
           data.deletedMatches || 0
@@ -686,7 +594,7 @@ export default function MyReportsPage() {
                   {canEdit && (
                     <button
                       type="button"
-                      onClick={() => openEditModal(report)}
+                      onClick={() => setEditingReport(report)}
                       className="inline-flex min-h-[38px] items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
                     >
                       <Edit3 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -721,10 +629,7 @@ export default function MyReportsPage() {
                   {canDelete && (
                     <button
                       type="button"
-                      onClick={() => {
-                        setDeletingReport(report);
-                        deleteDialogRef.current?.showModal();
-                      }}
+                      onClick={() => setDeletingReport(report)}
                       className="inline-flex min-h-[38px] items-center gap-1 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-semibold text-rose-900 hover:bg-rose-100"
                     >
                       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
@@ -738,303 +643,26 @@ export default function MyReportsPage() {
         </div>
       )}
 
-      {/* Accessible Native Edit Dialog */}
-      <dialog
-        ref={editDialogRef}
-        aria-labelledby="edit-dialog-title"
-        className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
-      >
-        <h1 id="edit-dialog-title" className="text-xl font-bold text-slate-900">
-          Edit Report: {editingReport?.itemName}
-        </h1>
-        <form onSubmit={handleSaveEdit} className="mt-4 space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div>
-              <label
-                htmlFor="edit-item-name"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Item name
-              </label>
-              <input
-                id="edit-item-name"
-                required
-                minLength={2}
-                value={editItemName}
-                onChange={(e) => setEditItemName(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
+      {editingReport && (
+        <EditReportDialog
+          key={editingReport.id}
+          report={editingReport}
+          busy={busyId === editingReport.id}
+          onClose={() => setEditingReport(null)}
+          onError={(msg) => setError(msg)}
+          onSubmit={handleSaveEdit}
+        />
+      )}
 
-            <div>
-              <label
-                htmlFor="edit-category"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Category
-              </label>
-              <select
-                id="edit-category"
-                value={editCategory}
-                onChange={(e) => setEditCategory(e.target.value as ItemCategory)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              >
-                {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
-                  <option key={k} value={k}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div>
-              <label
-                htmlFor="edit-color"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Color
-              </label>
-              <input
-                id="edit-color"
-                required
-                minLength={2}
-                value={editColor}
-                onChange={(e) => setEditColor(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="edit-brand"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Brand
-              </label>
-              <input
-                id="edit-brand"
-                value={editBrand}
-                onChange={(e) => setEditBrand(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="edit-location"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Location
-              </label>
-              <input
-                id="edit-location"
-                required
-                minLength={3}
-                value={editLocation}
-                onChange={(e) => setEditLocation(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-
-            <div>
-              <label
-                htmlFor="edit-datetime"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Date and time
-              </label>
-              <input
-                id="edit-datetime"
-                type="datetime-local"
-                required
-                value={editDateTime}
-                onChange={(e) => setEditDateTime(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label
-              htmlFor="edit-description"
-              className="block text-xs font-semibold text-slate-800"
-            >
-              Description
-            </label>
-            <textarea
-              id="edit-description"
-              required
-              minLength={10}
-              rows={3}
-              value={editDescription}
-              onChange={(e) => setEditDescription(e.target.value)}
-              className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-            />
-          </div>
-
-          {editingReport?.type === "lost" ? (
-            <div>
-              <label
-                htmlFor="edit-additional"
-                className="block text-xs font-semibold text-slate-800"
-              >
-                Additional identifying info
-              </label>
-              <textarea
-                id="edit-additional"
-                rows={2}
-                value={editAdditionalInfo}
-                onChange={(e) => setEditAdditionalInfo(e.target.value)}
-                className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-            </div>
-          ) : (
-            <div className="space-y-3 rounded-xl border border-teal-200 bg-teal-50/40 p-3">
-              <div>
-                <label
-                  htmlFor="edit-private"
-                  className="block text-xs font-semibold text-slate-800"
-                >
-                  Private distinguishing characteristics
-                </label>
-                <input
-                  id="edit-private"
-                  required
-                  minLength={5}
-                  disabled={
-                    editingReport?.status === "verification_pending" ||
-                    editingReport?.status === "claim_review"
-                  }
-                  value={editPrivateClues}
-                  onChange={(e) => setEditPrivateClues(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-60"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="edit-handover"
-                  className="block text-xs font-semibold text-slate-800"
-                >
-                  Safe handover instructions
-                </label>
-                <input
-                  id="edit-handover"
-                  required
-                  minLength={5}
-                  value={editHandover}
-                  onChange={(e) => setEditHandover(e.target.value)}
-                  className="mt-1 w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm"
-                />
-              </div>
-              <label className="flex items-center gap-2 text-xs text-slate-800">
-                <input
-                  type="checkbox"
-                  checked={editSensitive}
-                  onChange={(e) => setEditSensitive(e.target.checked)}
-                  className="h-4 w-4 accent-[#0d9488]"
-                />
-                Restrict sensitive document photo access
-              </label>
-            </div>
-          )}
-
-          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-            <p className="font-semibold text-slate-800">Photograph options</p>
-            <div className="flex flex-wrap items-center gap-3">
-              <label className="inline-flex items-center gap-1.5">
-                <input
-                  type="radio"
-                  name="imgAction"
-                  checked={editImageAction === "keep"}
-                  onChange={() => setEditImageAction("keep")}
-                />
-                Keep current ({editingReport?.hasImage ? "attached" : "none"})
-              </label>
-              {editingReport?.hasImage && (
-                <label className="inline-flex items-center gap-1.5">
-                  <input
-                    type="radio"
-                    name="imgAction"
-                    checked={editImageAction === "remove"}
-                    onChange={() => setEditImageAction("remove")}
-                  />
-                  Remove photo
-                </label>
-              )}
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-semibold text-slate-800">
-                <input
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={handleReplacementPhoto}
-                  className="visually-hidden"
-                />
-                Replace / Upload photo
-              </label>
-              {editReplacementImg && (
-                <span className="text-teal-700">
-                  Selected: {editReplacementImg.fileName}
-                </span>
-              )}
-            </div>
-          </div>
-
-          <div className="flex justify-end gap-2 border-t border-slate-200 pt-3">
-            <button
-              type="button"
-              onClick={() => editDialogRef.current?.close()}
-              className="min-h-[42px] rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700"
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              disabled={busyId === editingReport?.id}
-              className="min-h-[42px] rounded-xl bg-[#0b1d3a] px-5 py-2 text-sm font-semibold text-white hover:bg-[#15315b] disabled:opacity-50"
-            >
-              {busyId === editingReport?.id ? "Saving..." : "Save Changes"}
-            </button>
-          </div>
-        </form>
-      </dialog>
-
-      {/* Accessible Native Delete Confirmation Dialog */}
-      <dialog
-        ref={deleteDialogRef}
-        aria-labelledby="delete-dialog-title"
-        className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
-      >
-        <h1 id="delete-dialog-title" className="text-lg font-bold text-slate-900">
-          Delete report?
-        </h1>
-        <p className="mt-2 text-sm text-slate-700">
-          Are you sure you want to permanently delete{" "}
-          <strong className="font-semibold text-slate-900">
-            {deletingReport?.itemName}
-          </strong>
-          ? Any associated photo and unapproved match records will be cleaned up.
-        </p>
-        <div className="mt-5 flex justify-end gap-2">
-          <button
-            type="button"
-            autoFocus
-            onClick={() => {
-              deleteDialogRef.current?.close();
-              setDeletingReport(null);
-            }}
-            className="min-h-[42px] rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={busyId === deletingReport?.id}
-            onClick={() => void handleConfirmDelete()}
-            className="min-h-[42px] rounded-xl bg-rose-700 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-800 disabled:opacity-50"
-          >
-            {busyId === deletingReport?.id ? "Deleting..." : "Delete Report"}
-          </button>
-        </div>
-      </dialog>
+      {deletingReport && (
+        <DeleteReportDialog
+          key={deletingReport.id}
+          report={deletingReport}
+          busy={busyId === deletingReport.id}
+          onClose={() => setDeletingReport(null)}
+          onConfirm={handleConfirmDelete}
+        />
+      )}
     </div>
   );
 }

@@ -1,8 +1,10 @@
 import { NextResponse } from "next/server";
 import { orchestrateNewReport } from "@/lib/agents/coordinator";
-import { optimizeImageForStorage } from "@/lib/ai/image-optimizer";
-import { verifySameOrigin } from "@/lib/auth/csrf";
-import { checkRateLimit } from "@/lib/auth/rate-limit";
+import {
+  handleApiError,
+  prepareValidatedUploadedImage,
+  requireMutatingAuth,
+} from "@/lib/api-helpers";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import {
   sameDemoCohort,
@@ -11,11 +13,7 @@ import {
 } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 import type { ImageRecord, ReportRecord } from "@/lib/types";
-import {
-  createFoundReportSchema,
-  createLostReportSchema,
-  validateImageMagicBytes,
-} from "@/lib/validation";
+import { createFoundReportSchema, createLostReportSchema } from "@/lib/validation";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 30;
@@ -78,27 +76,12 @@ export async function GET(req: Request) {
 }
 
 export async function POST(req: Request) {
-  const csrfErr = verifySameOrigin(req);
-  if (csrfErr) return csrfErr;
-
-  const storage = getStorage();
-  const user = await getAuthenticatedUser(storage);
-  if (!user) {
-    return NextResponse.json(
-      { error: "Please sign in before submitting a report." },
-      { status: 401 }
-    );
-  }
-
-  const rate = checkRateLimit(`reports:create:${user.id}`, 15, 60_000);
-  if (!rate.allowed) {
-    return NextResponse.json(
-      {
-        error: `Report submission rate limit reached. Try again in ${rate.retryAfterSeconds}s.`,
-      },
-      { status: 429 }
-    );
-  }
+  const auth = await requireMutatingAuth(req, {
+    authMessage: "Please sign in before submitting a report.",
+    rateLimitKeyPrefix: "reports:create",
+    maxRequests: 15,
+  });
+  if (!auth.ok) return auth.response;
 
   let body: unknown;
   try {
@@ -131,6 +114,7 @@ export async function POST(req: Request) {
     );
   }
 
+  const { user, storage } = auth;
   const data = parsed.data;
   const reportId = `rep_${crypto.randomUUID()}`;
   const now = new Date().toISOString();
@@ -144,52 +128,25 @@ export async function POST(req: Request) {
   let imageMimeType: string | null = null;
 
   if (data.image) {
-    const validMagic = validateImageMagicBytes(
-      data.image.dataBase64,
-      data.image.mimeType
-    );
-    if (!validMagic) {
-      return NextResponse.json(
-        {
-          error:
-            "Uploaded image failed security validation (unsupported or corrupted file signature).",
-        },
-        { status: 400 }
-      );
-    }
+    const prepared = await prepareValidatedUploadedImage(data.image);
+    if (!prepared.ok) return prepared.response;
 
-    try {
-      const optimized = await optimizeImageForStorage(
-        data.image.dataBase64,
-        data.image.mimeType
-      );
-      imageId = `img_${crypto.randomUUID()}`;
-      imageMimeType = optimized.mimeType;
+    imageId = `img_${crypto.randomUUID()}`;
+    imageMimeType = prepared.image.mimeType;
 
-      const imageRecord: ImageRecord = {
-        id: imageId,
-        ownerId: user.id,
-        reportId,
-        isDemo: Boolean(user.isDemo),
-        ...(user.demoWorkspaceId ? { demoWorkspaceId: user.demoWorkspaceId } : {}),
-        mimeType: optimized.mimeType,
-        sizeBytes: optimized.optimizedBytes,
-        dataBase64: optimized.dataBase64,
-        isSensitive: isSensitiveDocument,
-        createdAt: now,
-      };
-      await storage.saveImage(imageRecord);
-    } catch (err) {
-      return NextResponse.json(
-        {
-          error:
-            err instanceof Error
-              ? err.message
-              : "Failed to store uploaded image safely.",
-        },
-        { status: 400 }
-      );
-    }
+    const imageRecord: ImageRecord = {
+      id: imageId,
+      ownerId: user.id,
+      reportId,
+      isDemo: Boolean(user.isDemo),
+      ...(user.demoWorkspaceId ? { demoWorkspaceId: user.demoWorkspaceId } : {}),
+      mimeType: prepared.image.mimeType,
+      sizeBytes: prepared.image.sizeBytes,
+      dataBase64: prepared.image.dataBase64,
+      isSensitive: isSensitiveDocument,
+      createdAt: now,
+    };
+    await storage.saveImage(imageRecord);
   }
 
   const report: ReportRecord = {
@@ -222,29 +179,32 @@ export async function POST(req: Request) {
     updatedAt: now,
   };
 
-  await storage.createReport(report);
+  try {
+    await storage.createReport(report);
+    const workflowResult = await orchestrateNewReport({ report, storage });
 
-  const workflowResult = await orchestrateNewReport({ report, storage });
+    const sanitizedMatches = await Promise.all(
+      workflowResult.matches.map(async (m) => {
+        const [lostRep, foundRep] = await Promise.all([
+          storage.getReportById(m.lostReportId),
+          storage.getReportById(m.foundReportId),
+        ]);
+        return sanitizeMatchForViewer(m, lostRep, foundRep, user.id, false);
+      })
+    );
 
-  const sanitizedMatches = await Promise.all(
-    workflowResult.matches.map(async (m) => {
-      const [lostRep, foundRep] = await Promise.all([
-        storage.getReportById(m.lostReportId),
-        storage.getReportById(m.foundReportId),
-      ]);
-      return sanitizeMatchForViewer(m, lostRep, foundRep, user.id, false);
-    })
-  );
-
-  return NextResponse.json(
-    {
-      report: sanitizeReportForViewer(workflowResult.report, {
-        viewerId: user.id,
-      }),
-      matchesFound: sanitizedMatches.length,
-      matches: sanitizedMatches,
-      events: workflowResult.events,
-    },
-    { status: 201 }
-  );
+    return NextResponse.json(
+      {
+        report: sanitizeReportForViewer(workflowResult.report, {
+          viewerId: user.id,
+        }),
+        matchesFound: sanitizedMatches.length,
+        matches: sanitizedMatches,
+        events: workflowResult.events,
+      },
+      { status: 201 }
+    );
+  } catch (err) {
+    return handleApiError(err, "Unable to create report.");
+  }
 }
