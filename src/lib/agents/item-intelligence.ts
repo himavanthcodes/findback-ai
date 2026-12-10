@@ -1,0 +1,157 @@
+import { extractAttributesDeterministically } from "../ai/deterministic";
+import type { GeminiProvider } from "../ai/gemini";
+import type { StorageAdapter } from "../storage/types";
+import type { AgentEventRecord, ReportRecord } from "../types";
+
+export interface ItemIntelligenceOutput {
+  report: ReportRecord;
+  event: AgentEventRecord;
+}
+
+/**
+ * Agent 1 — Item Intelligence Agent
+ * Analyzes uploaded images once via Gemini multimodal capabilities,
+ * normalizes item attributes, and degrades cleanly when Gemini is unavailable.
+ */
+export async function runItemIntelligenceAgent(params: {
+  report: ReportRecord;
+  storage: StorageAdapter;
+  gemini: GeminiProvider;
+  workflowId: string;
+  forceReanalyze?: boolean;
+}): Promise<ItemIntelligenceOutput> {
+  const start = Date.now();
+  const { report, storage, gemini, workflowId, forceReanalyze } = params;
+
+  // Reuse cached extracted attributes unless explicitly retried
+  if (
+    !forceReanalyze &&
+    report.extractedAttributes &&
+    report.aiAnalysisStatus === "completed"
+  ) {
+    const event: AgentEventRecord = {
+      id: `evt_${crypto.randomUUID()}`,
+      workflowId,
+      agentName: "ItemIntelligenceAgent",
+      action: "reuse_cached_attributes",
+      status: "skipped",
+      summary: `Reused cached item attributes for "${report.itemName}" without redundant Gemini call.`,
+      relatedReportId: report.id,
+      durationMs: Date.now() - start,
+      createdAt: new Date().toISOString(),
+    };
+    await storage.recordAgentEvent(event);
+    return { report, event };
+  }
+
+  let imageBase64: string | null = null;
+  let imageMimeType: string | null = null;
+  if (report.imageId) {
+    const img = await storage.getImageById(report.imageId);
+    if (img) {
+      imageBase64 = img.dataBase64;
+      imageMimeType = img.mimeType;
+    }
+  }
+
+  if (gemini.isConfigured()) {
+    try {
+      const { attributes, meta } = await gemini.analyzeItem({
+        itemName: report.itemName,
+        category: report.category,
+        description: report.description,
+        color: report.color,
+        brand: report.brand,
+        additionalInfo: report.additionalInfo,
+        imageBase64,
+        imageMimeType,
+      });
+
+      const isSensitive =
+        report.isSensitiveDocument || attributes.suggestedSensitive;
+
+      const updated =
+        (await storage.updateReport(report.id, {
+          extractedAttributes: attributes,
+          aiAnalysisStatus: "completed",
+          aiErrorMessage: null,
+          isSensitiveDocument: isSensitive,
+        })) ?? report;
+
+      const event: AgentEventRecord = {
+        id: `evt_${crypto.randomUUID()}`,
+        workflowId,
+        agentName: "ItemIntelligenceAgent",
+        action: imageBase64 ? "multimodal_image_and_text_analysis" : "text_attribute_extraction",
+        status: "completed",
+        summary: `Extracted structured attributes for "${report.itemName}" using ${meta.modelUsed}${
+          meta.usedFallback ? " (fallback)" : ""
+        }.`,
+        details: {
+          modelUsed: meta.modelUsed,
+          usedFallback: meta.usedFallback,
+          hasImage: Boolean(imageBase64),
+          sensitiveDetected: isSensitive,
+        },
+        relatedReportId: report.id,
+        durationMs: Date.now() - start,
+        createdAt: new Date().toISOString(),
+      };
+      await storage.recordAgentEvent(event);
+      return { report: updated, event };
+    } catch (err) {
+      const reason =
+        err instanceof Error ? err.message : "Gemini analysis failed.";
+      const fallbackAttrs = extractAttributesDeterministically(report);
+      const updated =
+        (await storage.updateReport(report.id, {
+          extractedAttributes: fallbackAttrs,
+          aiAnalysisStatus: "degraded",
+          aiErrorMessage: reason,
+        })) ?? report;
+
+      const event: AgentEventRecord = {
+        id: `evt_${crypto.randomUUID()}`,
+        workflowId,
+        agentName: "ItemIntelligenceAgent",
+        action: "deterministic_fallback_extraction",
+        status: "degraded",
+        summary: `Gemini unavailable (${reason}). Preserved report "${report.itemName}" with deterministic attribute extraction.`,
+        details: {
+          hasImage: Boolean(imageBase64),
+          error: reason,
+        },
+        relatedReportId: report.id,
+        durationMs: Date.now() - start,
+        createdAt: new Date().toISOString(),
+      };
+      await storage.recordAgentEvent(event);
+      return { report: updated, event };
+    }
+  }
+
+  // Gemini unconfigured -> clean deterministic extraction
+  const detAttrs = extractAttributesDeterministically(report);
+  const updated =
+    (await storage.updateReport(report.id, {
+      extractedAttributes: detAttrs,
+      aiAnalysisStatus: "degraded",
+      aiErrorMessage:
+        "GEMINI_API_KEY is not configured. Using deterministic attribute analysis.",
+    })) ?? report;
+
+  const event: AgentEventRecord = {
+    id: `evt_${crypto.randomUUID()}`,
+    workflowId,
+    agentName: "ItemIntelligenceAgent",
+    action: "deterministic_attribute_extraction",
+    status: "degraded",
+    summary: `Analyzed "${report.itemName}" deterministically (Gemini credentials not configured).`,
+    details: { hasImage: Boolean(imageBase64) },
+    relatedReportId: report.id,
+    durationMs: Date.now() - start,
+    createdAt: new Date().toISOString(),
+  };
+  await storage.recordAgentEvent(event);
+  return { report: updated, event };
+}
