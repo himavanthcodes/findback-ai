@@ -1,9 +1,15 @@
 # FindBack AI — Project Status
 
 **Last Updated:** 2026-12-10  
-**Current Phase:** Master Prompt 6 — Code Quality Optimization & Final Testing Complete
+**Current Phase:** Master Prompt 7 — Independent Audit Hardening & Final Release Verified
 
 ## Completed Milestones
+
+- [x] **Master Prompt 7 — Independent Complexity Reduction & Route Coverage:**
+  - Extracted `computeClaimDecisionUpdates` into `src/lib/storage/transaction-logic.ts` (shared across `LocalJsonStorageAdapter` and `FirestoreStorageAdapter`) and centralized telemetry construction in `src/lib/agents/event-builder.ts`.
+  - Applied `requireAuthenticatedUser` in `/api/matches` and `/api/claims`, extracted `checkImageAccessPermission` in `/api/images/[id]`, and decomposed `match-detective.ts` (`persistMatchEvaluationResult`, `reconcileSourceReportStatus`) and `report-lifecycle.ts` (`detectReportChanges`).
+  - Extracted `<ReportCard />` (`src/components/reports/ReportCard.tsx`), `<MatchCard />` (`src/components/matches/MatchCard.tsx`), and `<ClaimCard />` (`src/components/claims/ClaimCard.tsx`), reducing page component cyclomatic complexity significantly (`MatchesPage` 55→19, `ClaimsPage` 41→24, `MyReportsPage` 79→55).
+  - Added 3 HTTP-level regression tests (`tests/integration/routes-and-lifecycle-coverage.test.ts`) covering spoofed image magic bytes, active-claim edit locks, demo-to-real & archived image isolation, and terminal report retry rejection.
 
 - [x] **Master Prompt 6 — Code Quality Optimization & Expanded Coverage:**
   - Centralized API guard, JSON validation, image upload validation/optimization, and domain error mapping in `src/lib/api-helpers.ts`, eliminating duplicated boilerplate across 10 API routes.
@@ -62,10 +68,10 @@
 - `pnpm install --frozen-lockfile`: **Passed** (verified locally and in isolated clean checkout).
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors).
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings).
-- `pnpm test` (`vitest run`): **59 passed | 1 skipped (live Firestore test gated by env)** across 9+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `api-helpers-and-transactions.test.ts` 9, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 14, `api-routes-privacy.test.ts` 2).
-- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`15.59s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
+- `pnpm test` (`vitest run`): **62 passed | 1 skipped (live Firestore test gated by env)** across 10+1 files (`scoring.test.ts` 12, `firestore-auth.test.ts` 5, `verification-and-security.test.ts` 7, `gemini.test.ts` 5, `api-helpers-and-transactions.test.ts` 9, `workflow.test.ts` 2, `report-management.test.ts` 3, `audit-regressions.test.ts` 14, `api-routes-privacy.test.ts` 2, `routes-and-lifecycle-coverage.test.ts` 3).
+- `RUN_LIVE_FIRESTORE_TEST=true pnpm exec vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`19.62s` atomic transactions & full persistence against live Firestore `findback-ai-4163a` in `asia-south1`).
 - `pnpm build` & `VERCEL=1 pnpm build`: **Passed** (all routes compiled cleanly).
-- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`8.0s` using Playwright managed Chromium).
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`5.5s` using Playwright managed Chromium).
 - `axe-core` WCAG 2.2 AA audit across all 9 pages: **0 violations** (after upgrading primary teal buttons/nav active pills to `#0f766e`).
 
 ## Known Blockers & Limitations

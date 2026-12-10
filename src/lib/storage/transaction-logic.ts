@@ -325,3 +325,99 @@ export function matchesNotificationCohort(
   }
   return true;
 }
+
+export function computeClaimDecisionUpdates(params: {
+  claim: ClaimRecord;
+  targetStatus: "approved" | "rejected" | "recovered" | "cancelled";
+  decisionNote?: string;
+  match: MatchRecord | null;
+  lostReport: ReportRecord | null;
+  foundReport: ReportRecord | null;
+  lostMatches: MatchRecord[];
+  foundMatches: MatchRecord[];
+  now?: string;
+}): {
+  updatedClaim: ClaimRecord;
+  updatedMatch: MatchRecord | null;
+  updatedLostReport: ReportRecord | null;
+  updatedFoundReport: ReportRecord | null;
+  lostReportChanged: boolean;
+  foundReportChanged: boolean;
+  reopenedLostStatus?: RecoveryStatus;
+  reopenedFoundStatus?: RecoveryStatus;
+} {
+  const {
+    claim,
+    targetStatus,
+    decisionNote,
+    match,
+    lostReport,
+    foundReport,
+    lostMatches,
+    foundMatches,
+  } = params;
+  const now = params.now ?? new Date().toISOString();
+  const handoverInstructions =
+    targetStatus === "approved" || targetStatus === "recovered"
+      ? foundReport?.handoverInstructions || claim.handoverInstructions
+      : null;
+
+  const updatedClaim: ClaimRecord = {
+    ...claim,
+    status: targetStatus,
+    decisionNote: decisionNote ?? claim.decisionNote,
+    handoverInstructions,
+    updatedAt: now,
+  };
+
+  const updatedMatch: MatchRecord | null = match
+    ? { ...match, status: targetStatus, updatedAt: now }
+    : null;
+
+  let updatedLostReport = lostReport;
+  let updatedFoundReport = foundReport;
+  let lostReportChanged = false;
+  let foundReportChanged = false;
+  let reopenedLostStatus: RecoveryStatus | undefined;
+  let reopenedFoundStatus: RecoveryStatus | undefined;
+
+  if (targetStatus === "approved" || targetStatus === "recovered") {
+    if (lostReport && isReportTransitionAllowed(lostReport.status, targetStatus)) {
+      updatedLostReport = { ...lostReport, status: targetStatus, updatedAt: now };
+      lostReportChanged = true;
+    }
+    if (foundReport && isReportTransitionAllowed(foundReport.status, targetStatus)) {
+      updatedFoundReport = { ...foundReport, status: targetStatus, updatedAt: now };
+      foundReportChanged = true;
+    }
+  } else {
+    const excluded = new Set([claim.matchId]);
+    if (lostReport) {
+      const next = resolveReopenedReportStatus(lostReport, lostMatches, excluded);
+      if (next) {
+        reopenedLostStatus = next;
+        updatedLostReport = { ...lostReport, status: next, updatedAt: now };
+        lostReportChanged = true;
+      }
+    }
+    if (foundReport) {
+      const next = resolveReopenedReportStatus(foundReport, foundMatches, excluded);
+      if (next) {
+        reopenedFoundStatus = next;
+        updatedFoundReport = { ...foundReport, status: next, updatedAt: now };
+        foundReportChanged = true;
+      }
+    }
+  }
+
+  return {
+    updatedClaim,
+    updatedMatch,
+    updatedLostReport,
+    updatedFoundReport,
+    lostReportChanged,
+    foundReportChanged,
+    reopenedLostStatus,
+    reopenedFoundStatus,
+  };
+}

@@ -9,6 +9,7 @@ import type {
   ReportRecord,
 } from "../types";
 import { WorkflowTransactionError } from "../workflow-transitions";
+import { buildReportEventScope, createAgentEvent } from "./event-builder";
 import { runItemIntelligenceAgent } from "./item-intelligence";
 import { runMatchDetectiveAgent } from "./match-detective";
 import { coordinateMatchesCreated } from "./recovery-coordinator";
@@ -85,16 +86,6 @@ interface ReportUpdateResult {
   events: AgentEventRecord[];
 }
 
-function buildReportEventMeta(report: ReportRecord) {
-  return {
-    isDemo: Boolean(report.isDemo),
-    ...(report.demoWorkspaceId
-      ? { demoWorkspaceId: report.demoWorkspaceId }
-      : {}),
-    participantIds: [report.userId],
-  };
-}
-
 async function handleReportArchive(
   existing: ReportRecord,
   storage: StorageAdapter,
@@ -103,18 +94,16 @@ async function handleReportArchive(
 ): Promise<ReportUpdateResult> {
   const archived =
     (await storage.updateReport(existing.id, { isArchived: true })) ?? existing;
-  const evt: AgentEventRecord = {
-    id: `evt_${crypto.randomUUID()}`,
+  const evt = createAgentEvent({
     workflowId,
-    ...buildReportEventMeta(existing),
+    ...buildReportEventScope(existing),
     agentName: "RecoveryCoordinatorAgent",
     action: "report_archived",
     status: "completed",
     summary: `Archived report "${existing.itemName}" while preserving audit history.`,
     relatedReportId: existing.id,
-    durationMs: Date.now() - opStart,
-    createdAt: new Date().toISOString(),
-  };
+    startedAt: opStart,
+  });
   await storage.recordAgentEvent(evt);
   return { report: archived, reanalyzed: false, updatedMatches: 0, events: [evt] };
 }
@@ -138,18 +127,16 @@ async function handleReportWithdraw(
     rethrowWorkflowError(err);
   }
 
-  const evt: AgentEventRecord = {
-    id: `evt_${crypto.randomUUID()}`,
+  const evt = createAgentEvent({
     workflowId,
-    ...buildReportEventMeta(existing),
+    ...buildReportEventScope(existing),
     agentName: "RecoveryCoordinatorAgent",
     action: "report_withdrawn",
     status: "completed",
     summary: `Atomically withdrew report "${existing.itemName}" (${withdrawnRes.cancelledMatchIds.length} match(es), ${withdrawnRes.cancelledClaimIds.length} claim(s) cancelled).`,
     relatedReportId: existing.id,
-    durationMs: Date.now() - opStart,
-    createdAt: new Date().toISOString(),
-  };
+    startedAt: opStart,
+  });
   await storage.recordAgentEvent(evt);
   return {
     report: withdrawnRes.report,
@@ -157,6 +144,32 @@ async function handleReportWithdraw(
     updatedMatches: 0,
     events: [evt],
   };
+}
+
+function detectReportChanges(
+  existing: ReportRecord,
+  patch: ReportEditableFields,
+  imageChanged: boolean
+): { relevanceFieldsChanged: boolean; locationOrTimeChanged: boolean } {
+  const relevanceFields: Array<keyof ReportEditableFields> = [
+    "itemName",
+    "category",
+    "description",
+    "color",
+    "brand",
+    "additionalInfo",
+  ];
+  const relevanceFieldsChanged =
+    imageChanged ||
+    relevanceFields.some(
+      (key) => patch[key] !== undefined && patch[key] !== existing[key]
+    );
+  const locationOrTimeChanged =
+    (patch.location !== undefined && patch.location !== existing.location) ||
+    (patch.eventDateTime !== undefined &&
+      patch.eventDateTime !== existing.eventDateTime);
+
+  return { relevanceFieldsChanged, locationOrTimeChanged };
 }
 
 function assertEditableReportState(
@@ -332,21 +345,11 @@ export async function orchestrateUpdateReport(params: {
     storage,
   });
 
-  const relevanceFieldsChanged =
-    imageUpdate.imageChanged ||
-    (patch.itemName !== undefined && patch.itemName !== existing.itemName) ||
-    (patch.category !== undefined && patch.category !== existing.category) ||
-    (patch.description !== undefined &&
-      patch.description !== existing.description) ||
-    (patch.color !== undefined && patch.color !== existing.color) ||
-    (patch.brand !== undefined && patch.brand !== existing.brand) ||
-    (patch.additionalInfo !== undefined &&
-      patch.additionalInfo !== existing.additionalInfo);
-
-  const locationOrTimeChanged =
-    (patch.location !== undefined && patch.location !== existing.location) ||
-    (patch.eventDateTime !== undefined &&
-      patch.eventDateTime !== existing.eventDateTime);
+  const { relevanceFieldsChanged, locationOrTimeChanged } = detectReportChanges(
+    existing,
+    patch,
+    imageUpdate.imageChanged
+  );
 
   const updatedReport =
     (await storage.updateReport(existing.id, {
@@ -436,20 +439,18 @@ export async function orchestrateDeleteReport(params: {
     rethrowWorkflowError(err);
   }
 
-  const event: AgentEventRecord = {
-    id: `evt_${crypto.randomUUID()}`,
+  const event = createAgentEvent({
     workflowId: `wf_${crypto.randomUUID()}`,
     isDemo: delRes.isDemo,
-    ...(delRes.demoWorkspaceId ? { demoWorkspaceId: delRes.demoWorkspaceId } : {}),
+    demoWorkspaceId: delRes.demoWorkspaceId,
     participantIds: [params.actorId],
     agentName: "RecoveryCoordinatorAgent",
     action: "report_deleted",
     status: "completed",
     summary: `Atomically deleted report "${delRes.reportItemName}" and cleaned up ${delRes.deletedMatches} match record(s), ${delRes.deletedClaims} claim(s), and notifications while preserving audit history.`,
     relatedReportId: params.reportId,
-    durationMs: Date.now() - opStart,
-    createdAt: new Date().toISOString(),
-  };
+    startedAt: opStart,
+  });
   await storage.recordAgentEvent(event);
 
   return { deletedMatches: delRes.deletedMatches, events: [event] };

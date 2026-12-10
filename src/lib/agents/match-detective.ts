@@ -9,6 +9,7 @@ import type {
   MatchRecord,
   ReportRecord,
 } from "../types";
+import { buildReportEventScope, createAgentEvent } from "./event-builder";
 import { computeMatchScore } from "./scoring";
 
 export interface MatchDetectiveOutput {
@@ -239,6 +240,120 @@ async function reconcileUnvisitedMatches(params: {
   }
 }
 
+async function persistMatchEvaluationResult(params: {
+  existing: MatchRecord | null;
+  lostReport: ReportRecord;
+  foundReport: ReportRecord;
+  sourceReport: ReportRecord;
+  visual: VisualEvaluationResult;
+  hasSensitiveVisual: boolean;
+  matchThreshold: number;
+  storage: StorageAdapter;
+  createdMatches: MatchRecord[];
+  updatedMatches: MatchRecord[];
+  reactivatedMatches: MatchRecord[];
+  dismissedMatches: MatchRecord[];
+}): Promise<void> {
+  const {
+    existing,
+    lostReport,
+    foundReport,
+    sourceReport,
+    visual,
+    hasSensitiveVisual,
+    matchThreshold,
+    storage,
+    createdMatches,
+    updatedMatches,
+    reactivatedMatches,
+    dismissedMatches,
+  } = params;
+
+  const finalScore = computeMatchScore({
+    lostReport,
+    foundReport,
+    imageSimilarity: visual.imageSimilarity,
+    imageRationale: hasSensitiveVisual ? undefined : visual.imageRationale,
+  });
+
+  if (existing) {
+    const belowThreshold = finalScore.overallScore < matchThreshold;
+    const wasDismissed = existing.status === "dismissed";
+    const reactivated = wasDismissed && !belowThreshold;
+    const updated = await storage.updateMatch(existing.id, {
+      overallScore: finalScore.overallScore,
+      factorScores: finalScore.factorScores,
+      weightsUsed: finalScore.weightsUsed,
+      explanation: belowThreshold
+        ? `${finalScore.explanation} (Dismissed after edit/recalculation because score dropped below ${(matchThreshold * 100).toFixed(0)}% threshold.)`
+        : finalScore.explanation,
+      aiVisualComparisonUsed: visual.aiVisualComparisonUsed,
+      imageComparisonStatus: visual.imageComparisonStatus,
+      imageComparisonNote:
+        hasSensitiveVisual && visual.imageComparisonStatus === "completed"
+          ? "Visual comparison completed (protected item details hidden)."
+          : visual.imageComparisonNote,
+      disclaimer: finalScore.disclaimer,
+      ...(belowThreshold
+        ? { status: "dismissed" }
+        : wasDismissed
+          ? { status: "potential_match" }
+          : {}),
+    });
+    if (updated) {
+      updatedMatches.push(updated);
+      if (updated.status === "dismissed") dismissedMatches.push(updated);
+      else if (reactivated) reactivatedMatches.push(updated);
+    }
+    return;
+  }
+
+  if (finalScore.overallScore >= matchThreshold) {
+    const now = new Date().toISOString();
+    const saved = await storage.createMatch({
+      id: `match_${lostReport.id}__${foundReport.id}`,
+      lostReportId: lostReport.id,
+      foundReportId: foundReport.id,
+      lostUserId: lostReport.userId,
+      foundUserId: foundReport.userId,
+      isDemo: Boolean(lostReport.isDemo || foundReport.isDemo),
+      ...(sourceReport.demoWorkspaceId
+        ? { demoWorkspaceId: sourceReport.demoWorkspaceId }
+        : {}),
+      overallScore: finalScore.overallScore,
+      factorScores: finalScore.factorScores,
+      weightsUsed: finalScore.weightsUsed,
+      explanation: finalScore.explanation,
+      aiVisualComparisonUsed: visual.aiVisualComparisonUsed,
+      imageComparisonStatus: visual.imageComparisonStatus,
+      imageComparisonNote: visual.imageComparisonNote,
+      disclaimer: finalScore.disclaimer,
+      status: "potential_match",
+      createdAt: now,
+      updatedAt: now,
+    });
+    createdMatches.push(saved);
+  }
+}
+
+async function reconcileSourceReportStatus(
+  sourceReport: ReportRecord,
+  dismissedCount: number,
+  storage: StorageAdapter
+): Promise<void> {
+  if (dismissedCount === 0 || sourceReport.status !== "potential_match") return;
+  const remaining = await storage.listMatchesByReportId(sourceReport.id);
+  const hasActive = remaining.some(
+    (m) =>
+      m.status !== "dismissed" &&
+      m.status !== "rejected" &&
+      m.status !== "cancelled"
+  );
+  if (!hasActive) {
+    await storage.updateReport(sourceReport.id, { status: "reported" });
+  }
+}
+
 /**
  * Agent 2 — Match Detective Agent
  * Pre-filters and ranks compatible opposite-type candidates before invoking Gemini image comparison,
@@ -263,31 +378,22 @@ export async function runMatchDetectiveAgent(params: {
     deadlineAt,
   } = params;
   const cfg = getAppConfig();
-
-  const eventMeta = {
-    isDemo: Boolean(sourceReport.isDemo),
-    ...(sourceReport.demoWorkspaceId
-      ? { demoWorkspaceId: sourceReport.demoWorkspaceId }
-      : {}),
-    participantIds: [sourceReport.userId],
-  };
+  const eventScope = buildReportEventScope(sourceReport);
 
   if (
     sourceReport.isArchived ||
     INELIGIBLE_REPORT_STATUSES.has(sourceReport.status)
   ) {
-    const event: AgentEventRecord = {
-      id: `evt_${crypto.randomUUID()}`,
+    const event = createAgentEvent({
       workflowId,
-      ...eventMeta,
+      ...eventScope,
       agentName: "MatchDetectiveAgent",
       action: "skip_ineligible_report",
       status: "skipped",
       summary: `Skipped candidate matching for "${sourceReport.itemName}" because its status (${sourceReport.status}) is closed or terminal.`,
       relatedReportId: sourceReport.id,
-      durationMs: Date.now() - start,
-      createdAt: new Date().toISOString(),
-    };
+      startedAt: start,
+    });
     await storage.recordAgentEvent(event);
     return {
       createdMatches: [],
@@ -347,75 +453,22 @@ export async function runMatchDetectiveAgent(params: {
     });
     if (visual.usedGeminiCall) aiVisualComparisons += 1;
 
-    const hasSensitiveVisual =
-      isReportEffectivelySensitive(lostReport) ||
-      isReportEffectivelySensitive(foundReport);
-
-    const finalScore = computeMatchScore({
+    await persistMatchEvaluationResult({
+      existing,
       lostReport,
       foundReport,
-      imageSimilarity: visual.imageSimilarity,
-      imageRationale: hasSensitiveVisual ? undefined : visual.imageRationale,
+      sourceReport,
+      visual,
+      hasSensitiveVisual:
+        isReportEffectivelySensitive(lostReport) ||
+        isReportEffectivelySensitive(foundReport),
+      matchThreshold: cfg.matchThreshold,
+      storage,
+      createdMatches,
+      updatedMatches,
+      reactivatedMatches,
+      dismissedMatches,
     });
-
-    if (existing) {
-      const belowThreshold = finalScore.overallScore < cfg.matchThreshold;
-      const wasDismissed = existing.status === "dismissed";
-      const reactivated = wasDismissed && !belowThreshold;
-      const updated = await storage.updateMatch(existing.id, {
-        overallScore: finalScore.overallScore,
-        factorScores: finalScore.factorScores,
-        weightsUsed: finalScore.weightsUsed,
-        explanation: belowThreshold
-          ? `${finalScore.explanation} (Dismissed after edit/recalculation because score dropped below ${(cfg.matchThreshold * 100).toFixed(0)}% threshold.)`
-          : finalScore.explanation,
-        aiVisualComparisonUsed: visual.aiVisualComparisonUsed,
-        imageComparisonStatus: visual.imageComparisonStatus,
-        imageComparisonNote:
-          hasSensitiveVisual && visual.imageComparisonStatus === "completed"
-            ? "Visual comparison completed (protected item details hidden)."
-            : visual.imageComparisonNote,
-        disclaimer: finalScore.disclaimer,
-        ...(belowThreshold
-          ? { status: "dismissed" }
-          : wasDismissed
-            ? { status: "potential_match" }
-            : {}),
-      });
-      if (updated) {
-        updatedMatches.push(updated);
-        if (updated.status === "dismissed") dismissedMatches.push(updated);
-        else if (reactivated) reactivatedMatches.push(updated);
-      }
-      continue;
-    }
-
-    if (finalScore.overallScore >= cfg.matchThreshold) {
-      const now = new Date().toISOString();
-      const saved = await storage.createMatch({
-        id: `match_${lostReport.id}__${foundReport.id}`,
-        lostReportId: lostReport.id,
-        foundReportId: foundReport.id,
-        lostUserId: lostReport.userId,
-        foundUserId: foundReport.userId,
-        isDemo: Boolean(lostReport.isDemo || foundReport.isDemo),
-        ...(sourceReport.demoWorkspaceId
-          ? { demoWorkspaceId: sourceReport.demoWorkspaceId }
-          : {}),
-        overallScore: finalScore.overallScore,
-        factorScores: finalScore.factorScores,
-        weightsUsed: finalScore.weightsUsed,
-        explanation: finalScore.explanation,
-        aiVisualComparisonUsed: visual.aiVisualComparisonUsed,
-        imageComparisonStatus: visual.imageComparisonStatus,
-        imageComparisonNote: visual.imageComparisonNote,
-        disclaimer: finalScore.disclaimer,
-        status: "potential_match",
-        createdAt: now,
-        updatedAt: now,
-      });
-      createdMatches.push(saved);
-    }
   }
 
   if (recalculateExisting) {
@@ -428,23 +481,15 @@ export async function runMatchDetectiveAgent(params: {
     });
   }
 
-  if (dismissedMatches.length > 0 && sourceReport.status === "potential_match") {
-    const remainingMatches = await storage.listMatchesByReportId(sourceReport.id);
-    const hasActive = remainingMatches.some(
-      (m) =>
-        m.status !== "dismissed" &&
-        m.status !== "rejected" &&
-        m.status !== "cancelled"
-    );
-    if (!hasActive) {
-      await storage.updateReport(sourceReport.id, { status: "reported" });
-    }
-  }
+  await reconcileSourceReportStatus(
+    sourceReport,
+    dismissedMatches.length,
+    storage
+  );
 
-  const event: AgentEventRecord = {
-    id: `evt_${crypto.randomUUID()}`,
+  const event = createAgentEvent({
     workflowId,
-    ...eventMeta,
+    ...eventScope,
     agentName: "MatchDetectiveAgent",
     action: recalculateExisting ? "recalculate_matches" : "candidate_matching",
     status: "completed",
@@ -458,9 +503,8 @@ export async function runMatchDetectiveAgent(params: {
       threshold: cfg.matchThreshold,
     },
     relatedReportId: sourceReport.id,
-    durationMs: Date.now() - start,
-    createdAt: new Date().toISOString(),
-  };
+    startedAt: start,
+  });
   await storage.recordAgentEvent(event);
 
   return {

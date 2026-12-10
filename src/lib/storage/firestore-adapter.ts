@@ -6,7 +6,6 @@ import type {
   MatchRecord,
   NotificationRecord,
   RateLimitBucket,
-  RecoveryStatus,
   ReportRecord,
   UserRecord,
   VerificationAnswer,
@@ -23,6 +22,7 @@ import {
 import { FirestoreRestClient, type FirestoreDoc } from "./firestore-client";
 import {
   assertReportOwnershipAndWorkspace,
+  computeClaimDecisionUpdates,
   matchesNotificationCohort,
   prepareClaimCreation,
   prepareClaimDecisionAuthorization,
@@ -552,90 +552,68 @@ export class FirestoreStorageAdapter implements StorageAdapter {
         competingClaims: [...foundClaims, ...lostClaims],
       });
 
-      const now = new Date().toISOString();
-      const handoverInstructions =
-        targetStatus === "approved" || targetStatus === "recovered"
-          ? foundReport?.handoverInstructions || claim.handoverInstructions
-          : null;
+      const isClosed =
+        targetStatus !== "approved" && targetStatus !== "recovered";
+      const [lostMatches, foundMatches] = isClosed
+        ? await Promise.all([
+            lostReport ? this.listMatchesByReportId(lostReport.id, tx) : Promise.resolve([]),
+            foundReport ? this.listMatchesByReportId(foundReport.id, tx) : Promise.resolve([]),
+          ])
+        : [[], []];
 
-      const updatedClaim: ClaimRecord = {
-        ...claim,
-        status: targetStatus,
-        decisionNote: params.decisionNote ?? claim.decisionNote,
-        handoverInstructions,
-        updatedAt: now,
-      };
+      const computed = computeClaimDecisionUpdates({
+        claim,
+        targetStatus,
+        decisionNote: params.decisionNote,
+        match: matchSnap?.data ?? null,
+        lostReport,
+        foundReport,
+        lostMatches,
+        foundMatches,
+      });
+
       const writes: Array<Record<string, unknown>> = [
         {
           update: {
-            name: this.client.docPath("claims", updatedClaim.id),
-            ...this.client.encodeDoc(updatedClaim),
+            name: this.client.docPath("claims", computed.updatedClaim.id),
+            ...this.client.encodeDoc(computed.updatedClaim),
           },
         },
       ];
-
-      let updatedMatch: MatchRecord | null = matchSnap?.data ?? null;
-      if (matchSnap) {
-        updatedMatch = { ...matchSnap.data, status: targetStatus, updatedAt: now };
+      if (matchSnap && computed.updatedMatch) {
         writes.push({
           update: {
-            name: this.client.docPath("matches", updatedMatch.id),
-            ...this.client.encodeDoc(updatedMatch),
+            name: this.client.docPath("matches", computed.updatedMatch.id),
+            ...this.client.encodeDoc(computed.updatedMatch),
           },
         });
       }
-
-      let updatedLost = lostReport;
-      let updatedFound = foundReport;
-      let reopenedLostStatus: RecoveryStatus | undefined;
-      let reopenedFoundStatus: RecoveryStatus | undefined;
-
-      if (targetStatus === "approved" || targetStatus === "recovered") {
-        if (lostReport && isReportTransitionAllowed(lostReport.status, targetStatus)) {
-          updatedLost = { ...lostReport, status: targetStatus, updatedAt: now };
-          writes.push({
-            update: { name: this.client.docPath("reports", updatedLost.id), ...this.client.encodeDoc(updatedLost) },
-          });
-        }
-        if (foundReport && isReportTransitionAllowed(foundReport.status, targetStatus)) {
-          updatedFound = { ...foundReport, status: targetStatus, updatedAt: now };
-          writes.push({
-            update: { name: this.client.docPath("reports", updatedFound.id), ...this.client.encodeDoc(updatedFound) },
-          });
-        }
-      } else {
-        const excluded = new Set([claim.matchId]);
-        const [lostMatches, foundMatches] = await Promise.all([
-          lostReport ? this.listMatchesByReportId(lostReport.id, tx) : Promise.resolve([]),
-          foundReport ? this.listMatchesByReportId(foundReport.id, tx) : Promise.resolve([]),
-        ]);
-        if (lostReport) {
-          const next = resolveReopenedReportStatus(lostReport, lostMatches, excluded);
-          if (next) {
-            reopenedLostStatus = next;
-            updatedLost = { ...lostReport, status: next, updatedAt: now };
-            writes.push({ update: { name: this.client.docPath("reports", updatedLost.id), ...this.client.encodeDoc(updatedLost) } });
-          }
-        }
-        if (foundReport) {
-          const next = resolveReopenedReportStatus(foundReport, foundMatches, excluded);
-          if (next) {
-            reopenedFoundStatus = next;
-            updatedFound = { ...foundReport, status: next, updatedAt: now };
-            writes.push({ update: { name: this.client.docPath("reports", updatedFound.id), ...this.client.encodeDoc(updatedFound) } });
-          }
-        }
+      if (computed.lostReportChanged && computed.updatedLostReport) {
+        writes.push({
+          update: {
+            name: this.client.docPath("reports", computed.updatedLostReport.id),
+            ...this.client.encodeDoc(computed.updatedLostReport),
+          },
+        });
+      }
+      if (computed.foundReportChanged && computed.updatedFoundReport) {
+        writes.push({
+          update: {
+            name: this.client.docPath("reports", computed.updatedFoundReport.id),
+            ...this.client.encodeDoc(computed.updatedFoundReport),
+          },
+        });
       }
 
       return {
         writes,
         result: {
-          claim: updatedClaim,
-          match: updatedMatch,
-          lostReport: updatedLost,
-          foundReport: updatedFound,
-          reopenedLostStatus,
-          reopenedFoundStatus,
+          claim: computed.updatedClaim,
+          match: computed.updatedMatch,
+          lostReport: computed.updatedLostReport,
+          foundReport: computed.updatedFoundReport,
+          reopenedLostStatus: computed.reopenedLostStatus,
+          reopenedFoundStatus: computed.reopenedFoundStatus,
         },
       };
     });

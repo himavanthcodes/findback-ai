@@ -1,25 +1,21 @@
 import { NextResponse } from "next/server";
-import { getAuthenticatedUser } from "@/lib/auth/session";
+import { requireAuthenticatedUser } from "@/lib/api-helpers";
 import {
   sameDemoCohort,
   sanitizeClaimForViewer,
   sanitizeMatchForViewer,
   sanitizeReportForViewer,
 } from "@/lib/sanitize";
-import { getStorage } from "@/lib/storage";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  const storage = getStorage();
-  const user = await getAuthenticatedUser(storage);
-  if (!user) {
-    return NextResponse.json(
-      { error: "Authentication required to view claims." },
-      { status: 401 }
-    );
-  }
+  const auth = await requireAuthenticatedUser(
+    "Authentication required to view claims."
+  );
+  if (!auth.ok) return auth.response;
 
+  const { user, storage } = auth;
   const rawClaims = await storage.listClaimsForUser(user.id);
   const claims = rawClaims.filter((c) =>
     sameDemoCohort(

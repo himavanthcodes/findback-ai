@@ -8,7 +8,6 @@ import type {
   MatchRecord,
   NotificationRecord,
   PersistedDatabase,
-  RecoveryStatus,
   ReportRecord,
   UserRecord,
   VerificationAnswer,
@@ -20,6 +19,7 @@ import {
 } from "../workflow-transitions";
 import {
   assertReportOwnershipAndWorkspace,
+  computeClaimDecisionUpdates,
   matchesNotificationCohort,
   prepareClaimCreation,
   prepareClaimDecisionAuthorization,
@@ -463,64 +463,45 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
           : [],
       });
 
-      const now = new Date().toISOString();
-      const handoverInstructions =
-        targetStatus === "approved" || targetStatus === "recovered"
-          ? foundReport?.handoverInstructions || claim.handoverInstructions
-          : null;
-
-      const updatedClaim: ClaimRecord = {
-        ...claim,
-        status: targetStatus,
-        decisionNote: params.decisionNote ?? claim.decisionNote,
-        handoverInstructions,
-        updatedAt: now,
-      };
-      db.claims[cIdx] = updatedClaim;
-
       const mIdx = db.matches.findIndex((m) => m.id === claim.matchId);
-      const updatedMatch =
-        mIdx !== -1
-          ? (db.matches[mIdx] = { ...db.matches[mIdx], status: targetStatus, updatedAt: now })
-          : null;
+      const isClosed =
+        targetStatus !== "approved" && targetStatus !== "recovered";
+      const matchFor = (repId: string) =>
+        isClosed
+          ? db.matches.filter(
+              (m) => m.lostReportId === repId || m.foundReportId === repId
+            )
+          : [];
 
-      let updatedLost = lostReport;
-      let updatedFound = foundReport;
-      let reopenedLostStatus: RecoveryStatus | undefined;
-      let reopenedFoundStatus: RecoveryStatus | undefined;
+      const computed = computeClaimDecisionUpdates({
+        claim,
+        targetStatus,
+        decisionNote: params.decisionNote,
+        match: mIdx !== -1 ? db.matches[mIdx] : null,
+        lostReport,
+        foundReport,
+        lostMatches: lostReport ? matchFor(lostReport.id) : [],
+        foundMatches: foundReport ? matchFor(foundReport.id) : [],
+      });
 
-      if (targetStatus === "approved" || targetStatus === "recovered") {
-        if (lIdx !== -1 && isReportTransitionAllowed(db.reports[lIdx].status, targetStatus)) {
-          updatedLost = db.reports[lIdx] = { ...db.reports[lIdx], status: targetStatus, updatedAt: now };
-        }
-        if (fIdx !== -1 && isReportTransitionAllowed(db.reports[fIdx].status, targetStatus)) {
-          updatedFound = db.reports[fIdx] = { ...db.reports[fIdx], status: targetStatus, updatedAt: now };
-        }
-      } else {
-        const excluded = new Set([claim.matchId]);
-        if (lIdx !== -1) {
-          const next = resolveReopenedReportStatus(db.reports[lIdx], db.matches.filter((m) => m.lostReportId === db.reports[lIdx].id || m.foundReportId === db.reports[lIdx].id), excluded);
-          if (next) {
-            reopenedLostStatus = next;
-            updatedLost = db.reports[lIdx] = { ...db.reports[lIdx], status: next, updatedAt: now };
-          }
-        }
-        if (fIdx !== -1) {
-          const next = resolveReopenedReportStatus(db.reports[fIdx], db.matches.filter((m) => m.lostReportId === db.reports[fIdx].id || m.foundReportId === db.reports[fIdx].id), excluded);
-          if (next) {
-            reopenedFoundStatus = next;
-            updatedFound = db.reports[fIdx] = { ...db.reports[fIdx], status: next, updatedAt: now };
-          }
-        }
+      db.claims[cIdx] = computed.updatedClaim;
+      if (mIdx !== -1 && computed.updatedMatch) {
+        db.matches[mIdx] = computed.updatedMatch;
+      }
+      if (lIdx !== -1 && computed.lostReportChanged && computed.updatedLostReport) {
+        db.reports[lIdx] = computed.updatedLostReport;
+      }
+      if (fIdx !== -1 && computed.foundReportChanged && computed.updatedFoundReport) {
+        db.reports[fIdx] = computed.updatedFoundReport;
       }
 
       return {
-        claim: updatedClaim,
-        match: updatedMatch,
-        lostReport: updatedLost,
-        foundReport: updatedFound,
-        reopenedLostStatus,
-        reopenedFoundStatus,
+        claim: computed.updatedClaim,
+        match: computed.updatedMatch,
+        lostReport: computed.updatedLostReport,
+        foundReport: computed.updatedFoundReport,
+        reopenedLostStatus: computed.reopenedLostStatus,
+        reopenedFoundStatus: computed.reopenedFoundStatus,
       };
     });
   }
