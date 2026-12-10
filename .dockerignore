@@ -1,0 +1,14 @@
+node_modules
+.next
+.git
+.gitignore
+.local-data
+.env
+.env.*
+!.env.example
+playwright-report
+test-results
+blob-report
+*.log
+*.tsbuildinfo
+tests

@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { verifySameOrigin } from "@/lib/auth/csrf";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { getStorage } from "@/lib/storage";
 
@@ -27,6 +28,9 @@ const patchSchema = z.object({
 });
 
 export async function PATCH(req: Request) {
+  const csrfErr = verifySameOrigin(req);
+  if (csrfErr) return csrfErr;
+
   const storage = getStorage();
   const user = await getAuthenticatedUser(storage);
   if (!user) {

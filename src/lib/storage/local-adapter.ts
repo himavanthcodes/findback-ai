@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { MAX_STORED_IMAGE_BYTES } from "../config";
 import type {
   AgentEventRecord,
   ClaimRecord,
@@ -41,6 +42,11 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
       detail:
         "Using local JSON file adapter (.local-data). Suitable for local dev and automated tests; configure FIREBASE_PROJECT_ID for Cloud Run / production persistence.",
     };
+  }
+
+  async ping(): Promise<{ ok: boolean; detail: string }> {
+    this.ensureDir();
+    return { ok: true, detail: "Local JSON storage writable." };
   }
 
   private ensureDir() {
@@ -151,6 +157,14 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
     return db.reports.find((r) => r.id === id) ?? null;
   }
 
+  async deleteReport(id: string): Promise<boolean> {
+    return this.withWriteLock((db) => {
+      const before = db.reports.length;
+      db.reports = db.reports.filter((r) => r.id !== id);
+      return db.reports.length < before;
+    });
+  }
+
   async listReports(filter?: ReportFilter): Promise<ReportRecord[]> {
     const db = this.readDb();
     let list = db.reports.slice();
@@ -174,9 +188,25 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
   }
 
   async saveImage(image: ImageRecord): Promise<ImageRecord> {
+    const rawBytes = Buffer.from(image.dataBase64, "base64").length;
+    if (rawBytes > MAX_STORED_IMAGE_BYTES) {
+      throw new Error(
+        `Image payload (${Math.round(rawBytes / 1024)} KB) exceeds the ${Math.round(
+          MAX_STORED_IMAGE_BYTES / 1024
+        )} KB inline storage limit.`
+      );
+    }
     return this.withWriteLock((db) => {
       db.images.push(image);
       return image;
+    });
+  }
+
+  async deleteImage(id: string): Promise<boolean> {
+    return this.withWriteLock((db) => {
+      const before = db.images.length;
+      db.images = db.images.filter((img) => img.id !== id);
+      return db.images.length < before;
     });
   }
 
@@ -243,6 +273,23 @@ export class LocalJsonStorageAdapter implements StorageAdapter {
           m.lostReportId === lostReportId && m.foundReportId === foundReportId
       ) ?? null
     );
+  }
+
+  async listMatchesByReportId(reportId: string): Promise<MatchRecord[]> {
+    const db = this.readDb();
+    return db.matches.filter(
+      (m) => m.lostReportId === reportId || m.foundReportId === reportId
+    );
+  }
+
+  async deleteMatchesByReportId(reportId: string): Promise<number> {
+    return this.withWriteLock((db) => {
+      const before = db.matches.length;
+      db.matches = db.matches.filter(
+        (m) => m.lostReportId !== reportId && m.foundReportId !== reportId
+      );
+      return before - db.matches.length;
+    });
   }
 
   async listMatchesForUser(userId: string): Promise<MatchRecord[]> {

@@ -99,7 +99,7 @@ export default function VerifyMatchPage() {
         </p>
         <Link
           href="/auth"
-          className="mt-4 inline-flex min-h-[44px] items-center rounded-xl bg-[#0f2544] px-5 py-2 text-sm font-semibold text-white"
+          className="mt-4 inline-flex min-h-[44px] items-center rounded-xl bg-[#0b1d3a] px-5 py-2 text-sm font-semibold text-white"
         >
           Sign in
         </Link>
@@ -109,7 +109,7 @@ export default function VerifyMatchPage() {
 
   if (done && claim) {
     return (
-      <div className="mx-auto max-w-2xl rounded-2xl border border-teal-200 bg-white p-8 shadow-sm">
+      <div className="mx-auto max-w-2xl rounded-2xl border border-teal-200 bg-white p-8 shadow-xs">
         <div className="flex items-start gap-3">
           <CheckCircle2
             className="mt-0.5 h-7 w-7 shrink-0 text-teal-600"
@@ -121,14 +121,14 @@ export default function VerifyMatchPage() {
             </h1>
             <p className="text-sm text-slate-700">
               The Ownership Verification Agent evaluated your responses and
-              escalated your claim to the finder for final confirmation. No item
-              is handed over automatically by AI alone.
+              escalated your claim to the finder for final confirmation. AI
+              assessments never authorize handover automatically.
             </p>
             <div className="flex flex-wrap gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => router.push("/claims")}
-                className="inline-flex min-h-[44px] items-center rounded-xl bg-[#0f2544] px-5 py-2.5 text-sm font-semibold text-white"
+                className="inline-flex min-h-[44px] items-center rounded-xl bg-[#0b1d3a] px-5 py-2.5 text-sm font-semibold text-white"
               >
                 Track Claim Status
               </button>
@@ -145,6 +145,15 @@ export default function VerifyMatchPage() {
     );
   }
 
+  const answeredCount = claim
+    ? claim.questions.filter((q) => (answers[q.id] || "").trim().length > 0)
+        .length
+    : 0;
+  const totalQuestions = claim?.questions.length || 0;
+  const remainingAttempts = claim
+    ? Math.max(0, claim.maxAttempts - claim.attemptCount)
+    : 0;
+
   return (
     <div className="mx-auto max-w-2xl space-y-6">
       <div>
@@ -152,8 +161,8 @@ export default function VerifyMatchPage() {
           Verify Ownership
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Answer these questions generated from private found-item clues. Your
-          answers are evaluated securely on the server.
+          Answer these non-leading questions generated from protected evidence.
+          Your answers are evaluated securely on the server.
         </p>
       </div>
 
@@ -170,16 +179,37 @@ export default function VerifyMatchPage() {
       {claim && (
         <form
           onSubmit={handleSubmit}
-          className="space-y-5 rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
+          className="space-y-5 rounded-2xl border border-slate-200 bg-white p-6 shadow-xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 px-4 py-3 text-xs text-slate-700">
-            <span className="inline-flex items-center gap-1.5 font-semibold">
-              <Shield className="h-4 w-4 text-[#0d9488]" aria-hidden="true" />
-              Never enter passwords, PINs, or full government ID numbers.
-            </span>
-            <span>
-              Attempts: {claim.attemptCount} / {claim.maxAttempts}
-            </span>
+          <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs text-slate-700">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-semibold">
+                <Shield className="h-4 w-4 text-[#0d9488]" aria-hidden="true" />
+                Never enter passwords, PINs, or full government ID numbers.
+              </span>
+              <span className="font-bold text-[#0b1d3a]">
+                {remainingAttempts} attempt{remainingAttempts === 1 ? "" : "s"}{" "}
+                remaining ({claim.attemptCount}/{claim.maxAttempts} used)
+              </span>
+            </div>
+            <div>
+              <div className="flex justify-between text-[11px] text-slate-600">
+                <span>
+                  Progress: {answeredCount} of {totalQuestions} answered
+                </span>
+                <span>
+                  {totalQuestions > 0
+                    ? Math.round((answeredCount / totalQuestions) * 100)
+                    : 0}
+                  %
+                </span>
+              </div>
+              <progress
+                max={Math.max(1, totalQuestions)}
+                value={answeredCount}
+                className="mt-1 h-2 w-full accent-[#0d9488]"
+              />
+            </div>
           </div>
 
           {claim.questions.map((q, index) => (
@@ -202,7 +232,7 @@ export default function VerifyMatchPage() {
                 onChange={(e) =>
                   setAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
                 }
-                placeholder="Enter your answer..."
+                placeholder="Provide specific identifying details..."
                 className="mt-1.5 w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-base"
               />
             </div>

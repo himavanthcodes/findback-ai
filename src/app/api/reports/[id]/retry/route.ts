@@ -3,15 +3,19 @@ import {
   orchestrateRetryAnalysis,
   WorkflowError,
 } from "@/lib/agents/coordinator";
+import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { sanitizeReportForViewer } from "@/lib/sanitize";
 import { getStorage } from "@/lib/storage";
 
 export async function POST(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const csrfErr = verifySameOrigin(req);
+  if (csrfErr) return csrfErr;
+
   const storage = getStorage();
   const user = await getAuthenticatedUser(storage);
   if (!user) {

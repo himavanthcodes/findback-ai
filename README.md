@@ -1,8 +1,9 @@
 # FindBack AI
 
-**Tagline:** *Lost something? Let AI find the connection.*
+**Lost doesn't mean gone.**  
+*Intelligent matching. Secure verification. Successful reunions.*
 
-FindBack AI is an AI-powered Lost & Found platform built for educational institutions, public spaces, and large events. It connects lost-item reports with found-item submissions using multimodal intelligence, explainable weighted matching, private ownership verification, real-time in-app notifications, and a coordinated four-agent recovery workflow.
+FindBack AI is a full-stack AI-powered Lost & Found platform built for educational institutions, public spaces, and large events. It connects lost-item reports with found-item submissions using multimodal intelligence, normalized explainable matching, private ownership verification, persistent in-app notifications, and a coordinated four-agent recovery workflow.
 
 ---
 
@@ -12,54 +13,62 @@ FindBack AI is an AI-powered Lost & Found platform built for educational institu
 
 Educational institutions, public spaces, and large events frequently experience cases of lost and misplaced belongings, such as identification cards, electronic devices, wallets, books, and personal accessories. Identifying and returning these items to their rightful owners is often a manual and time-consuming process, as lost and found reports are maintained separately and matching information is difficult.
 
-FindBack AI autonomously analyzes images, descriptions, timestamps, and locations to identify potential matches, verify ownership through private evidence questions, notify users, and coordinate recovery through a secure human-confirmed lifecycle.
+FindBack AI autonomously analyzes images, descriptions, timestamps, and locations to identify potential matches, verify ownership through non-leading questions derived from private clues, notify users, and facilitate recovery through a secure human-confirmed lifecycle.
 
 ---
 
-## Key Features
+## Application Architecture & Four-Agent Workflow
 
-- **Secure Campus Authentication:** Server-side HMAC-signed `HttpOnly` session cookies (`scrypt` password hashing, rate limiting, and zero client-controlled `userId` trust), plus one-click demo campus accounts for evaluation.
-- **Lost Item Reporting (`/report/lost`):** Structured form with optional photo upload (never blocked if user lacks a photo), dynamic weight adjustment, validation, and immediate matching.
-- **Found Item Reporting (`/report/found`):** Captures public appearance separately from **private distinguishing characteristics** and **safe handover instructions**. Automatically restricts sensitive document/ID images.
-- **Explainable Automatic Matching (`/matches`):** Configurable default weights (**Image 40% / Description 30% / Location 20% / Time 10%**), dynamic re-normalization when images are missing, candidate pre-filtering, duplicate-match prevention, and explicit separation of similarity score from verified ownership.
-- **Ownership Verification (`/verify`):** Server-generated verification questions from hidden evidence (never revealing answers or asking for PINs/passwords), attempt limits (max 3 attempts), and AI recommendation escalation.
-- **Recovery Lifecycle & Notifications (`/claims`, `/notifications`):** Persistent in-app notifications with unread counters and enforced state transitions: `Reported → Potential Match → Verification Pending → Claim Review → Approved → Recovered` (plus `Rejected` / `Cancelled`), preventing duplicate recovery.
-- **Real Backend Agent Activity (`/agents`):** Live audit timeline derived exclusively from actual backend workflow executions.
-
----
-
-## Multi-Agent Architecture
-
-| Agent | File | Responsibilities |
-| :--- | :--- | :--- |
-| **1. Item Intelligence Agent** | `src/lib/agents/item-intelligence.ts` | Analyzes uploaded photos once via Gemini multimodal structured JSON, extracts normalized attributes, detects ID/document sensitivity, and falls back deterministically if Gemini is unavailable. |
-| **2. Match Detective Agent** | `src/lib/agents/match-detective.ts` | Pre-filters compatible opposite-type reports, performs bounded pairwise Gemini visual comparisons only when both items have photos, computes explainable weighted scores, and prevents duplicate matches. |
-| **3. Ownership Verification Agent** | `src/lib/agents/ownership-verification.ts` | Generates non-leaking questions from private clues, evaluates claimant answers securely on the server with prompt-injection delimiting, and escalates uncertain or likely claims for human finder confirmation. |
-| **4. Recovery Coordinator Agent** | `src/lib/agents/recovery-coordinator.ts` | Enforces valid lifecycle transitions, prevents duplicate recovery, dispatches persistent notifications, and records immutable workflow events. |
-
-Orchestrated by `src/lib/agents/coordinator.ts`.
+- **Frontend:** Next.js 16.5 (App Router, React 19, TypeScript, Tailwind CSS v4) with WCAG 2.2 AA semantics, responsive mobile layout, native `<dialog>` confirmation/edit modals, and live backend metrics.
+- **Backend APIs:** Next.js Route Handlers with server-side session validation, CSRF origin checks, sliding-window rate limiting, and Zod input validation.
+- **Coordinated Multi-Agent Pipeline (`src/lib/agents/coordinator.ts`):**
+  1. **Item Intelligence Agent (`src/lib/agents/item-intelligence.ts`):** Compresses images (`sharp`), analyzes uploaded photos once via Gemini multimodal JSON extraction, normalizes item attributes, classifies genuine sensitive IDs/documents accurately, and falls back deterministically when AI is unavailable.
+  2. **Match Detective Agent (`src/lib/agents/match-detective.ts`):** Pre-filters compatible opposite-type reports (with demo/real cohort isolation and archived-item exclusion), performs bounded pairwise Gemini visual comparisons only when both reports include photos, recalculates existing matches on edit/retry without creating duplicates, and computes explainable normalized scores.
+  3. **Ownership Verification Agent (`src/lib/agents/ownership-verification.ts`):** Generates 1–3 non-leading, non-repetitive questions from private clues without revealing expected answers, evaluates claimant responses conservatively on the server (with prompt-injection delimiting), enforces attempt limits (`MAX_VERIFICATION_ATTEMPTS=3`), and escalates uncertain/thin-evidence claims for human review.
+  4. **Recovery Coordinator Agent (`src/lib/agents/recovery-coordinator.ts`):** Dispatches persistent notifications, guards lifecycle transitions (`Reported → Potential Match → Verification Pending → Claim Review → Approved → Recovered`, plus `Rejected`/`Cancelled`), prevents duplicate recovery and conflicting claims, and logs real execution events.
 
 ---
 
-## Google Services Used
+## Normalized Matching Algorithm (`src/lib/agents/scoring.ts`)
 
-- **Google Gemini API (`@google/genai`)**: Uses `ai.interactions.create` with structured JSON schemas (`gemini-3.8-flash` primary, `gemini-3.5-flash-lite` fallback) for multimodal image/text extraction, visual pair comparison, verification question generation, and answer evaluation.
-- **Google Cloud Firestore & Cloud Storage (Production Adapter)**: `src/lib/storage/firestore-adapter.ts` connects via `google-auth-library` (Cloud Run ADC or `GOOGLE_APPLICATION_CREDENTIALS`) when `FIREBASE_PROJECT_ID` is configured, with a clean local JSON development adapter (`src/lib/storage/local-adapter.ts`) for local runs and automated tests.
-- **Google Cloud Run Ready**: Configured with `output: "standalone"`, `PORT=8080`, and `Dockerfile`.
+- **Normalized Weights (Sum = 1.00):**
+  - **Image Intelligence:** 35% (when both reports have images and visual AI comparison succeeds)
+  - **Description Similarity:** 25%
+  - **Attributes (Category, Brand & Color):** 15% (consolidated without double-counting)
+  - **Location Compatibility:** 15%
+  - **Timestamp Alignment:** 10%
+- **Missing Image Handling:** Weights are re-normalized proportionally across Description, Attributes, Location, and Time (`Image = 0%`). No artificial image similarity is ever assigned.
+- **Contradiction Penalties:** Explicit brand mismatches, disjoint primary colors, incompatible categories, or implausible timelines (`found` >24h before `lost`) apply transparent subtractive adjustments (`weightedBaseScore - contradictionPenalty = overallScore`).
+- **UI Transparency:** Every match card explicitly distinguishes `No Photo`, `AI Unavailable`, `Not Compared`, and completed visual scores (`%`), displaying the exact arithmetic breakdown and reminding users that even identical images never prove physical item ownership.
 
 ---
 
-## Requirements Traceability Matrix
+## Google Services Integration
 
-| Requirement Area | Implemented Module / Route | Verification Test |
-| :--- | :--- | :--- |
-| Authentication & Server Authorization | `src/lib/auth/*`, `src/app/api/auth/*`, `src/lib/sanitize.ts` | `tests/integration/workflow.test.ts`, `tests/e2e/recovery-flow.spec.ts` |
-| Lost & Found Reporting + Validation | `src/lib/validation.ts`, `src/app/api/reports/route.ts`, `src/components/ReportForm.tsx` | `tests/unit/scoring.test.ts`, `tests/e2e/recovery-flow.spec.ts` |
-| Sensitive Image & Private Clue Protection | `src/lib/sanitize.ts`, `src/app/api/images/[id]/route.ts` | `tests/integration/workflow.test.ts`, `tests/e2e/recovery-flow.spec.ts` |
-| Multimodal Matching & Missing-Image Weighting | `src/lib/agents/scoring.ts`, `src/lib/agents/match-detective.ts` | `tests/unit/scoring.test.ts`, `tests/integration/workflow.test.ts` |
-| Gemini Resilience, Retries & Fallback | `src/lib/ai/gemini.ts`, `src/lib/ai/deterministic.ts` | `tests/unit/gemini.test.ts`, `tests/integration/workflow.test.ts` |
-| Ownership Verification & Attempt Limits | `src/lib/agents/ownership-verification.ts`, `src/app/api/claims/[id]/verify/route.ts` | `tests/integration/workflow.test.ts`, `tests/e2e/recovery-flow.spec.ts` |
-| Notifications & Recovery Lifecycle | `src/lib/agents/recovery-coordinator.ts`, `src/app/api/claims/[id]/decision/route.ts`, `src/app/api/notifications/route.ts` | `tests/unit/scoring.test.ts`, `tests/integration/workflow.test.ts`, `tests/e2e/recovery-flow.spec.ts` |
+- **Google Gemini API (`@google/genai`):**
+  - Interactions API (`gemini-3.5-flash-lite` primary, `gemini-3.8-flash` fallback) with Zod schema enforcement, `retries: { strategy: "none" }` + `timeout_ms` + `AbortSignal.timeout`, per-model daily-quota cooldown circuit breaker, and deterministic fallback.
+- **Google Cloud Firestore (`src/lib/storage/firestore-adapter.ts`):**
+  - Native mode (`asia-south1`, project `findback-ai-4163a`) via `google-auth-library` REST client with single-field `runQuery` filters, optimistic concurrency (`currentDocument.updateTime`) on critical updates, and inline image compression enforcing `< 680 KB` raw (`< 1 MiB` Firestore document safety limit).
+  - Local dev adapter (`src/lib/storage/local-adapter.ts`) is strictly isolated to local development and automated tests; production fails closed if `FIREBASE_PROJECT_ID` is unset.
+
+---
+
+## Security & Accessibility Measures
+
+- **Security:** `scrypt` salted password hashing, HMAC-SHA256 `HttpOnly` `SameSite=Lax` session cookies, production `AUTH_SECRET` strength guard, same-origin CSRF checks (`src/lib/auth/csrf.ts`), magic-byte image validation, sliding-window rate limits (including `/api/health?checkAi=true`), demo-to-real cohort isolation, strict redaction of `privateCharacteristics`, `handoverInstructions`, and sensitive ID/document images (`src/lib/sanitize.ts`).
+- **Accessibility:** Semantic landmarks (`<header>`, `<nav>`, `<main>`, `<search>`, `<footer>`), skip-to-content link, single `<h1>` per page, explicit `<label for>` + `aria-describedby` associations, native `<dialog>` modals with `autoFocus` on safe Cancel buttons, high-contrast `:focus-visible` outlines, icon+text status badges, `prefers-reduced-motion` support, and verified zero horizontal overflow at `375px` mobile width.
+
+---
+
+## Automated Test Results & Performance
+
+- `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors)
+- `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings)
+- `pnpm test` (`vitest run`): **29/29 passed** across 5 unit/integration files (plus 1 live Firestore test run separately via `RUN_LIVE_FIRESTORE_TEST=true`)
+- Live Firestore Smoke Test (`tests/integration/firestore-smoke.test.ts`): **1/1 passed** (`25.4s` full Lost → Found → Match → Verification → Approval → Recovery + inline compressed image + oversized rejection against `findback-ai-4163a`)
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`8.4s` — full recovery workflow + My Reports search/edit/delete + mobile overflow & keyboard skip-link check)
+- `pnpm build` (`next build`): **Passed**
+- **Gemini Multimodal Latency:** Optimized from **74–93s** down to **~5.5s** total round-trip (item extraction + dual-image visual comparison on compressed 2.5 MB uploads).
 
 ---
 
@@ -69,14 +78,13 @@ Orchestrated by `src/lib/agents/coordinator.ts`.
    ```bash
    pnpm install
    ```
-2. Copy `.env.example` to `.env.local` and configure values as needed:
+2. Copy `.env.example` to `.env.local` and configure:
    - `PORT=8080`
-   - `AUTH_SECRET=<random-32+-char-secret>`
-   - `GEMINI_API_KEY=<your-gemini-api-key>` (optional locally; deterministic fallback remains active if omitted)
-   - `GEMINI_MODEL=gemini-3.8-flash`
-   - `GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite`
-   - `FIREBASE_PROJECT_ID=` (optional; enables Google Cloud Firestore persistence)
-   - `GCS_BUCKET_NAME=` (optional; enables Google Cloud Storage for images)
+   - `AUTH_SECRET=<cryptographically-random-secret-min-32-chars>`
+   - `GEMINI_API_KEY=<your-gemini-api-key>`
+   - `GEMINI_MODEL=gemini-3.5-flash-lite`
+   - `GEMINI_FALLBACK_MODEL=gemini-3.8-flash`
+   - `FIREBASE_PROJECT_ID=findback-ai-4163a` (enables Firestore; ADC locally or Cloud Run service account in production)
 3. Start development server:
    ```bash
    pnpm dev
@@ -85,24 +93,32 @@ Orchestrated by `src/lib/agents/coordinator.ts`.
 
 ---
 
-## Testing & Production Build
+## Cloud Run Deployment Instructions
 
-- **Typecheck & Lint:** `pnpm typecheck && pnpm lint`
-- **Unit & Integration Tests (Vitest):** `pnpm test`
-- **End-to-End Tests (Playwright):** `pnpm test:e2e`
-- **Production Build:** `pnpm build`
-
----
-
-## Deployment Guidance (Google Cloud Run)
-
-1. Provision a Firestore database (Native mode) in your GCP project and optionally a GCS bucket for images.
-2. Deploy from source or `Dockerfile` with environment variables `FIREBASE_PROJECT_ID`, `GCS_BUCKET_NAME`, `AUTH_SECRET`, `GEMINI_API_KEY`, `GEMINI_MODEL=gemini-3.8-flash`, `GEMINI_FALLBACK_MODEL=gemini-3.5-flash-lite`.
-3. Ensure the Cloud Run service account has `roles/datastore.user` and `roles/storage.objectAdmin`.
+1. Ensure the GCP project (`findback-ai-4163a`) has billing enabled and `run.googleapis.com`, `artifactregistry.googleapis.com`, `cloudbuild.googleapis.com`, and `firestore.googleapis.com` enabled.
+2. Create a dedicated least-privilege runtime service account with `roles/datastore.user` (no local JSON key files in container; `.dockerignore` excludes `.env*` and `.local-data`).
+   - *Cross-project note:* If Cloud Run deploys in a different GCP project than Firestore (`findback-ai-4163a`), grant the Cloud Run service account `roles/datastore.user` on project `findback-ai-4163a` and set `FIREBASE_PROJECT_ID=findback-ai-4163a`.
+3. Build and deploy from source using the included `Dockerfile` (`node:22-slim`, `output: "standalone"`, `PORT=8080`):
+   ```bash
+   gcloud run deploy findback-ai \
+     --source . \
+     --region asia-south1 \
+     --platform managed \
+     --allow-unauthenticated \
+     --port 8080 \
+     --min-instances 0 \
+     --max-instances 5 \
+     --concurrency 40 \
+     --memory 512Mi \
+     --service-account findback-runner@findback-ai-4163a.iam.gserviceaccount.com \
+     --set-env-vars "NODE_ENV=production,FIREBASE_PROJECT_ID=findback-ai-4163a,GEMINI_MODEL=gemini-3.5-flash-lite,GEMINI_FALLBACK_MODEL=gemini-3.8-flash" \
+     --set-secrets "AUTH_SECRET=findback-auth-secret:latest,GEMINI_API_KEY=findback-gemini-key:latest"
+   ```
 
 ---
 
 ## Known Limitations
 
-- **Local Persistence Mode:** When `FIREBASE_PROJECT_ID` is not set, FindBack AI uses `.local-data/findback-db.json` for local development. Local filesystem storage is non-persistent across Cloud Run container restarts; Firestore must be configured for production persistence.
-- **Gemini Live API Key Verification:** If `GEMINI_API_KEY` is unset or external network is restricted, multimodal calls automatically degrade to deterministic attribute, description, location, and timestamp matching while allowing safe manual retry once credentials are configured.
+- **Cloud Run Billing / API Enablement:** `gcloud billing projects describe findback-ai-4163a` shows `billingEnabled: false` and `run.googleapis.com` is not yet enabled, so live Cloud Run deployment awaits billing/credits activation.
+- **Firestore Inline Image Cap:** Without Cloud Storage (`GCS_BUCKET_NAME`), compressed images are stored inline in Firestore (`<= 680 KB` raw to stay within Firestore's `1 MiB` document limit).
+- **Gemini Primary Model Quota:** `gemini-3.8-flash` has a 20 RPD Free Tier quota; `gemini-3.5-flash-lite` is configured as the reliable primary multimodal model with `gemini-3.8-flash` as fallback.

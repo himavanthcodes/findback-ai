@@ -8,7 +8,7 @@ export default defineConfig({
   reporter: "list",
   timeout: 45000,
   use: {
-    baseURL: "http://127.0.0.1:8091",
+    baseURL: "http://127.0.0.1:8093",
     trace: "on-first-retry",
   },
   projects: [
@@ -20,15 +20,19 @@ export default defineConfig({
       },
     },
   ],
-  webServer: {
-    command: "node node_modules/next/dist/bin/next start -p 8091",
-    url: "http://127.0.0.1:8091/api/health",
-    reuseExistingServer: !process.env.CI,
-    timeout: 60000,
-    env: {
-      FINDBACK_LOCAL_DB_PATH: ".local-data/e2e-db.json",
-      AUTH_SECRET: "playwright-e2e-test-secret-32-chars-min",
-      ALLOW_LOCAL_STORAGE_IN_PROD: "true",
-    },
-  },
+  ...(process.env.PLAYWRIGHT_EXTERNAL_SERVER
+    ? {}
+    : {
+        webServer: {
+          command: "node node_modules/next/dist/bin/next start -p 8093",
+          url: "http://127.0.0.1:8093/api/health",
+          reuseExistingServer: true,
+          timeout: 60000,
+          env: {
+            FINDBACK_LOCAL_DB_PATH: ".local-data/e2e-db.json",
+            AUTH_SECRET: "playwright-e2e-test-secret-32-chars-min",
+            ALLOW_LOCAL_STORAGE_IN_PROD: "true",
+          },
+        },
+      }),
 });

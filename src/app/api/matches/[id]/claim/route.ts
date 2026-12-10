@@ -3,13 +3,17 @@ import {
   orchestrateInitiateClaim,
   WorkflowError,
 } from "@/lib/agents/coordinator";
+import { verifySameOrigin } from "@/lib/auth/csrf";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { getStorage } from "@/lib/storage";
 
 export async function POST(
-  _req: Request,
+  req: Request,
   context: { params: Promise<{ id: string }> }
 ) {
+  const csrfErr = verifySameOrigin(req);
+  if (csrfErr) return csrfErr;
+
   const storage = getStorage();
   const user = await getAuthenticatedUser(storage);
   if (!user) {

@@ -14,6 +14,7 @@ import {
   PackageCheck,
   PlusCircle,
   SearchCheck,
+  Sparkles,
   X,
 } from "lucide-react";
 import { useAuth } from "./AuthProvider";
@@ -23,7 +24,7 @@ const NAV_LINKS = [
   { href: "/report/lost", label: "Report Lost", icon: SearchCheck },
   { href: "/report/found", label: "Report Found", icon: PlusCircle },
   { href: "/reports", label: "My Reports", icon: FileSearch },
-  { href: "/matches", label: "AI Matches", icon: Compass },
+  { href: "/matches", label: "AI Matches", icon: Sparkles },
   { href: "/claims", label: "Recovery", icon: PackageCheck },
   { href: "/agents", label: "Agents", icon: Bot },
 ];
@@ -34,19 +35,24 @@ export function Navbar() {
   const [mobileOpen, setMobileOpen] = useState(false);
 
   return (
-    <header className="sticky top-0 z-40 border-b border-slate-200 bg-[#0f2544] text-white shadow-sm">
+    <header className="sticky top-0 z-40 border-b border-white/10 bg-[#0b1d3a] text-white shadow-sm">
       <a href="#main-content" className="skip-link">
         Skip to main content
       </a>
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-3 sm:px-6">
         <Link
           href="/"
-          className="flex items-center gap-2.5 rounded-lg px-2 py-1 text-lg font-bold tracking-tight text-white hover:bg-white/10"
+          className="flex shrink-0 items-center gap-2.5 rounded-xl px-2 py-1 text-lg font-bold tracking-tight text-white hover:bg-white/10"
         >
-          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#0d9488] text-white">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#0d9488] text-white shadow-inner">
             <SearchCheck className="h-5 w-5" aria-hidden="true" />
           </span>
-          <span>FindBack AI</span>
+          <span className="flex flex-col leading-none">
+            <span>FindBack AI</span>
+            <span className="text-[10px] font-medium tracking-wider text-teal-200 uppercase">
+              Lost &amp; Found Detective
+            </span>
+          </span>
         </Link>
 
         <nav
@@ -60,9 +66,9 @@ export function Navbar() {
                 key={item.href}
                 href={item.href}
                 aria-current={active ? "page" : undefined}
-                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-3 py-2 text-sm font-medium transition-colors ${
                   active
-                    ? "bg-[#0d9488] text-white"
+                    ? "bg-[#0d9488] text-white shadow-sm"
                     : "text-slate-100 hover:bg-white/10"
                 }`}
               >
@@ -80,7 +86,7 @@ export function Navbar() {
                 ? `, ${unreadNotifications} unread`
                 : ""
             }`}
-            className={`relative inline-flex min-h-[40px] min-w-[40px] items-center justify-center rounded-lg px-2.5 py-2 text-sm font-medium transition-colors ${
+            className={`relative inline-flex min-h-[42px] min-w-[42px] items-center justify-center rounded-xl px-2.5 py-2 text-sm font-medium transition-colors ${
               pathname === "/notifications"
                 ? "bg-[#0d9488] text-white"
                 : "text-slate-100 hover:bg-white/10"
@@ -96,13 +102,18 @@ export function Navbar() {
 
           {user ? (
             <div className="hidden items-center gap-2 sm:flex">
-              <span className="rounded-lg bg-white/10 px-3 py-1.5 text-xs font-medium text-teal-100">
-                {user.name}
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-medium text-teal-100">
+                {user.isDemo && (
+                  <span className="rounded bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold text-slate-950 uppercase">
+                    Demo
+                  </span>
+                )}
+                <span className="max-w-[140px] truncate">{user.name}</span>
               </span>
               <button
                 type="button"
                 onClick={() => void logout()}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/20 px-3 py-1.5 text-sm font-medium text-white hover:bg-white/10"
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/20 px-3 py-1.5 text-sm font-medium text-white hover:bg-white/10"
               >
                 <LogOut className="h-4 w-4" aria-hidden="true" />
                 Sign out
@@ -111,7 +122,7 @@ export function Navbar() {
           ) : (
             <Link
               href="/auth"
-              className="hidden min-h-[40px] items-center gap-1.5 rounded-lg bg-[#0d9488] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#0f766e] sm:inline-flex"
+              className="hidden min-h-[40px] items-center gap-1.5 rounded-xl bg-[#0d9488] px-3.5 py-2 text-sm font-semibold text-white hover:bg-[#0f766e] sm:inline-flex"
             >
               <LogIn className="h-4 w-4" aria-hidden="true" />
               Sign in
@@ -124,7 +135,7 @@ export function Navbar() {
             aria-controls="mobile-nav-menu"
             aria-label={mobileOpen ? "Close menu" : "Open menu"}
             onClick={() => setMobileOpen((prev) => !prev)}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg border border-white/20 text-white hover:bg-white/10 lg:hidden"
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl border border-white/20 text-white hover:bg-white/10 lg:hidden"
           >
             {mobileOpen ? (
               <X className="h-5 w-5" aria-hidden="true" />
@@ -139,7 +150,7 @@ export function Navbar() {
         <nav
           id="mobile-nav-menu"
           aria-label="Mobile"
-          className="border-t border-white/15 bg-[#09172e] px-4 py-3 lg:hidden"
+          className="border-t border-white/15 bg-[#071429] px-4 py-3 lg:hidden"
         >
           <ul className="space-y-1">
             {NAV_LINKS.map((item) => {
@@ -151,7 +162,7 @@ export function Navbar() {
                     href={item.href}
                     onClick={() => setMobileOpen(false)}
                     aria-current={active ? "page" : undefined}
-                    className={`flex min-h-[44px] items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium ${
+                    className={`flex min-h-[44px] items-center gap-2.5 rounded-xl px-3 py-2 text-sm font-medium ${
                       active
                         ? "bg-[#0d9488] text-white"
                         : "text-slate-100 hover:bg-white/10"
@@ -165,9 +176,10 @@ export function Navbar() {
             })}
             <li className="border-t border-white/15 pt-2">
               {user ? (
-                <div className="flex items-center justify-between gap-2 px-3 py-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
                   <span className="text-xs font-medium text-teal-100">
-                    Signed in as {user.name}
+                    {user.isDemo ? "[Demo] " : ""}
+                    {user.name}
                   </span>
                   <button
                     type="button"
@@ -175,7 +187,7 @@ export function Navbar() {
                       setMobileOpen(false);
                       void logout();
                     }}
-                    className="rounded-lg border border-white/25 px-3 py-1.5 text-xs font-semibold text-white"
+                    className="min-h-[40px] rounded-xl border border-white/25 px-3 py-1.5 text-xs font-semibold text-white"
                   >
                     Sign out
                   </button>
@@ -184,7 +196,7 @@ export function Navbar() {
                 <Link
                   href="/auth"
                   onClick={() => setMobileOpen(false)}
-                  className="flex min-h-[44px] items-center gap-2 rounded-lg bg-[#0d9488] px-3 py-2 text-sm font-semibold text-white"
+                  className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#0d9488] px-3 py-2 text-sm font-semibold text-white"
                 >
                   <LogIn className="h-4 w-4" aria-hidden="true" />
                   Sign in / Demo Accounts

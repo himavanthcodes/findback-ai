@@ -43,9 +43,11 @@ export async function runMatchDetectiveAgent(params: {
   const oppositeType = sourceReport.type === "lost" ? "found" : "lost";
   const allCandidates = await storage.listReports({ type: oppositeType });
 
-  // Filter incompatible or inactive candidates before any expensive AI request
+  // Filter incompatible, archived, demo-mismatched, or inactive candidates before any expensive AI request
   const eligibleCandidates = allCandidates.filter((candidate) => {
     if (candidate.userId === sourceReport.userId) return false;
+    if (Boolean(candidate.isDemo) !== Boolean(sourceReport.isDemo)) return false;
+    if (candidate.isArchived || sourceReport.isArchived) return false;
     if (
       candidate.status === "recovered" ||
       candidate.status === "cancelled" ||
@@ -175,6 +177,7 @@ export async function runMatchDetectiveAgent(params: {
         foundReportId: foundReport.id,
         lostUserId: lostReport.userId,
         foundUserId: foundReport.userId,
+        isDemo: Boolean(lostReport.isDemo || foundReport.isDemo),
         overallScore: finalScore.overallScore,
         factorScores: finalScore.factorScores,
         weightsUsed: finalScore.weightsUsed,

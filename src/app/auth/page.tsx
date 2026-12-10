@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import { AlertCircle, KeyRound, UserPlus } from "lucide-react";
+import { AlertCircle, KeyRound, ShieldCheck, UserPlus } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 
 export default function AuthPage() {
@@ -46,55 +46,28 @@ export default function AuthPage() {
   }
 
   return (
-    <div className="mx-auto max-w-xl space-y-6">
+    <div className="mx-auto max-w-2xl space-y-6">
       <div>
         <h1 className="text-2xl font-extrabold text-slate-900 sm:text-3xl">
-          Campus Account Access
+          Account Sign In &amp; Registration
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Server-verified session cookies protect your reports, private item
-          clues, and claim decisions.
+          Protected by server-signed HttpOnly session cookies and scrypt
+          password hashing.
         </p>
       </div>
 
       {user && (
-        <div className="rounded-2xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950">
-          Currently signed in as <strong>{user.name}</strong> ({user.email}).
+        <div
+          role="status"
+          className="rounded-2xl border border-teal-200 bg-teal-50 p-4 text-sm text-teal-950"
+        >
+          Currently signed in as <strong>{user.name}</strong> ({user.email})
+          {user.isDemo ? " — Isolated Demo Sandbox" : ""}.
         </div>
       )}
 
-      <section
-        aria-labelledby="demo-accounts-heading"
-        className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm"
-      >
-        <h2
-          id="demo-accounts-heading"
-          className="text-sm font-bold uppercase tracking-wide text-slate-700"
-        >
-          Demo Campus Accounts (One-Click Switch)
-        </h2>
-        <p className="mt-1 text-xs text-slate-600">
-          Use two separate demo accounts to test the full Lost → Found →
-          Verification → Recovery workflow.
-        </p>
-        <div className="mt-3 flex flex-wrap gap-2.5">
-          {demoAccounts.map((acc) => (
-            <button
-              key={acc.id}
-              type="button"
-              onClick={async () => {
-                const ok = await loginDemo(acc.email);
-                if (ok) router.push("/reports");
-              }}
-              className="inline-flex min-h-[44px] items-center rounded-xl bg-[#0d9488] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0f766e]"
-            >
-              Sign in as {acc.name}
-            </button>
-          ))}
-        </div>
-      </section>
-
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
+      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
         <div className="mb-5 flex gap-2 border-b border-slate-200 pb-3">
           <button
             type="button"
@@ -104,7 +77,7 @@ export default function AuthPage() {
             }}
             className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm font-semibold ${
               tab === "login"
-                ? "bg-[#0f2544] text-white"
+                ? "bg-[#0b1d3a] text-white"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
@@ -119,7 +92,7 @@ export default function AuthPage() {
             }}
             className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm font-semibold ${
               tab === "register"
-                ? "bg-[#0f2544] text-white"
+                ? "bg-[#0b1d3a] text-white"
                 : "bg-slate-100 text-slate-700 hover:bg-slate-200"
             }`}
           >
@@ -205,7 +178,7 @@ export default function AuthPage() {
           <button
             type="submit"
             disabled={submitting}
-            className="min-h-[46px] w-full rounded-xl bg-[#0f2544] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#173660] disabled:opacity-50"
+            className="min-h-[46px] w-full rounded-xl bg-[#0b1d3a] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#15315b] disabled:opacity-50"
           >
             {submitting
               ? "Please wait..."
@@ -215,6 +188,42 @@ export default function AuthPage() {
           </button>
         </form>
       </div>
+
+      {/* Clearly Separated Evaluator Demo Access */}
+      <section
+        aria-labelledby="demo-accounts-heading"
+        className="rounded-2xl border border-amber-200 bg-amber-50/60 p-5"
+      >
+        <div className="flex items-center gap-2 text-amber-950">
+          <ShieldCheck className="h-5 w-5 text-amber-700" aria-hidden="true" />
+          <h2
+            id="demo-accounts-heading"
+            className="text-sm font-bold tracking-wide uppercase"
+          >
+            Evaluator Demo Sandbox (Isolated from Real Users)
+          </h2>
+        </div>
+        <p className="mt-1 text-xs text-amber-900">
+          Demo accounts operate strictly inside an isolated demo namespace and
+          never access real user reports, admin privileges, or private user
+          evidence.
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2.5">
+          {demoAccounts.map((acc) => (
+            <button
+              key={acc.id}
+              type="button"
+              onClick={async () => {
+                const ok = await loginDemo(acc.email);
+                if (ok) router.push("/reports");
+              }}
+              className="inline-flex min-h-[44px] items-center rounded-xl bg-[#0d9488] px-4 py-2 text-sm font-semibold text-white hover:bg-[#0f766e]"
+            >
+              Demo Sign-In: {acc.name}
+            </button>
+          ))}
+        </div>
+      </section>
     </div>
   );
 }

@@ -7,20 +7,31 @@ import type { StorageAdapter } from "./types";
 let cachedAdapter: StorageAdapter | null = null;
 let seeded = false;
 
+export class PersistenceConfigurationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PersistenceConfigurationError";
+  }
+}
+
 export function getStorage(customAdapter?: StorageAdapter): StorageAdapter {
   if (customAdapter) return customAdapter;
   if (cachedAdapter) return cachedAdapter;
 
   const cfg = getAppConfig();
-  if (cfg.firebaseProjectId) {
+  if (process.env.FINDBACK_LOCAL_DB_PATH && (!cfg.isProd || cfg.allowLocalStorageInProd)) {
+    cachedAdapter = new LocalJsonStorageAdapter(
+      process.env.FINDBACK_LOCAL_DB_PATH
+    );
+  } else if (cfg.firebaseProjectId) {
     cachedAdapter = new FirestoreStorageAdapter(
       cfg.firebaseProjectId,
       cfg.gcsBucketName
     );
   } else {
     if (cfg.isProd && !cfg.allowLocalStorageInProd) {
-      console.warn(
-        "[FindBack AI] FIREBASE_PROJECT_ID is not set in production mode. Falling back to ephemeral local JSON adapter; set FIREBASE_PROJECT_ID for persistent Cloud Run storage."
+      throw new PersistenceConfigurationError(
+        "Production persistence is not configured: FIREBASE_PROJECT_ID must be set (do not rely on ephemeral container storage in production)."
       );
     }
     cachedAdapter = new LocalJsonStorageAdapter();

@@ -7,6 +7,7 @@ const nextConfig: NextConfig = {
     process.env.NEXT_STANDALONE === "true" || process.platform !== "win32"
       ? "standalone"
       : undefined,
+  serverExternalPackages: ["sharp"],
   images: {
     unoptimized: true,
   },

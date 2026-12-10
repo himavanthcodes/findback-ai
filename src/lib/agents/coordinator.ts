@@ -168,6 +168,25 @@ export async function orchestrateInitiateClaim(params: {
   if (foundReport.status === "recovered") {
     throw new WorkflowError("This found item has already been recovered.", 409);
   }
+  if (foundReport.isArchived || lostReport.isArchived) {
+    throw new WorkflowError("Archived reports cannot initiate new claims.", 409);
+  }
+
+  // Prevent conflicting claims if another claimant already has an approved/recovered claim on this found item
+  const foundMatches = await storage.listMatchesByReportId(foundReport.id);
+  for (const siblingMatch of foundMatches) {
+    if (siblingMatch.id === match.id) continue;
+    const siblingClaim = await storage.getClaimByMatchId(siblingMatch.id);
+    if (
+      siblingClaim &&
+      (siblingClaim.status === "approved" || siblingClaim.status === "recovered")
+    ) {
+      throw new WorkflowError(
+        "Another claim for this found item has already been approved.",
+        409
+      );
+    }
+  }
 
   const workflowId = `wf_${crypto.randomUUID().slice(0, 8)}`;
   const { questions } = await generateVerificationQuestionsForClaim({
@@ -507,6 +526,322 @@ export async function orchestrateClaimDecision(params: {
   });
 
   return { claim: updatedClaim };
+}
+
+export async function orchestrateUpdateReport(params: {
+  reportId: string;
+  actorId: string;
+  action: "edit" | "withdraw" | "archive";
+  patch?: Partial<
+    Pick<
+      ReportRecord,
+      | "itemName"
+      | "category"
+      | "description"
+      | "color"
+      | "brand"
+      | "location"
+      | "eventDateTime"
+      | "additionalInfo"
+      | "privateCharacteristics"
+      | "handoverInstructions"
+      | "isSensitiveDocument"
+    >
+  >;
+  imageAction?: "keep" | "remove" | "replace";
+  newImage?: {
+    mimeType: "image/jpeg" | "image/png" | "image/webp";
+    dataBase64: string;
+    sizeBytes: number;
+  } | null;
+  storage?: StorageAdapter;
+  gemini?: GeminiProvider;
+}): Promise<{
+  report: ReportRecord;
+  reanalyzed: boolean;
+  updatedMatches: number;
+}> {
+  const storage = params.storage ?? getStorage();
+  const gemini = params.gemini ?? getGeminiProvider();
+  const report = await storage.getReportById(params.reportId);
+
+  if (!report) {
+    throw new WorkflowError("Report not found.", 404);
+  }
+  if (report.userId !== params.actorId) {
+    throw new WorkflowError(
+      "You are not authorized to modify another user's report.",
+      403
+    );
+  }
+
+  const linkedMatches = await storage.listMatchesByReportId(report.id);
+  const linkedClaims = (
+    await Promise.all(linkedMatches.map((m) => storage.getClaimByMatchId(m.id)))
+  ).filter((c): c is ClaimRecord => Boolean(c));
+
+  const hasActiveClaim = linkedClaims.some(
+    (c) =>
+      c.status === "verification_pending" ||
+      c.status === "claim_review" ||
+      c.status === "approved"
+  );
+
+  const workflowId = `wf_${crypto.randomUUID().slice(0, 8)}`;
+
+  if (params.action === "archive") {
+    if (
+      report.status !== "recovered" &&
+      report.status !== "approved" &&
+      report.status !== "rejected" &&
+      report.status !== "cancelled"
+    ) {
+      throw new WorkflowError(
+        "Only approved, recovered, rejected, or cancelled reports can be archived. Withdraw active reports first.",
+        409
+      );
+    }
+    const updated =
+      (await storage.updateReport(report.id, { isArchived: true })) ?? report;
+    await storage.recordAgentEvent({
+      id: `evt_${crypto.randomUUID()}`,
+      workflowId,
+      agentName: "RecoveryCoordinatorAgent",
+      action: "report_archived",
+      status: "completed",
+      summary: `Archived report "${report.itemName}" while preserving claim and recovery history.`,
+      relatedReportId: report.id,
+      durationMs: 4,
+      createdAt: new Date().toISOString(),
+    });
+    return { report: updated, reanalyzed: false, updatedMatches: 0 };
+  }
+
+  if (params.action === "withdraw") {
+    if (report.status === "recovered") {
+      throw new WorkflowError(
+        "Recovered reports cannot be withdrawn; archive the report instead.",
+        409
+      );
+    }
+    for (const c of linkedClaims) {
+      if (c.status !== "recovered" && c.status !== "rejected" && c.status !== "cancelled") {
+        await storage.updateClaim(c.id, {
+          status: "cancelled",
+          decisionNote: "Report withdrawn by owner.",
+        });
+        const otherUser =
+          c.claimantId === params.actorId ? c.finderId : c.claimantId;
+        await sendNotification({
+          storage,
+          userId: otherUser,
+          type: "claim_rejected",
+          title: "Report Withdrawn",
+          message: `The report for "${report.itemName}" was withdrawn by its reporter; the active claim was cancelled.`,
+          linkUrl: "/claims",
+          relatedReportId: report.id,
+          relatedMatchId: c.matchId,
+          relatedClaimId: c.id,
+        });
+      }
+    }
+    for (const m of linkedMatches) {
+      if (m.status !== "recovered") {
+        await storage.updateMatch(m.id, { status: "cancelled" });
+      }
+    }
+    const updated =
+      (await storage.updateReport(report.id, { status: "cancelled" })) ?? report;
+
+    await storage.recordAgentEvent({
+      id: `evt_${crypto.randomUUID()}`,
+      workflowId,
+      agentName: "RecoveryCoordinatorAgent",
+      action: "report_withdrawn",
+      status: "completed",
+      summary: `Safely withdrew report "${report.itemName}" and cancelled ${linkedClaims.length} linked claim(s).`,
+      relatedReportId: report.id,
+      durationMs: 6,
+      createdAt: new Date().toISOString(),
+    });
+    return { report: updated, reanalyzed: false, updatedMatches: 0 };
+  }
+
+  // Edit action
+  if (report.status === "recovered") {
+    throw new WorkflowError(
+      "Recovered reports are locked and cannot be edited.",
+      409
+    );
+  }
+
+  const patch = { ...(params.patch || {}) };
+  if (
+    hasActiveClaim &&
+    typeof patch.privateCharacteristics === "string" &&
+    patch.privateCharacteristics !== report.privateCharacteristics
+  ) {
+    throw new WorkflowError(
+      "Private verification clues cannot be modified while an active verification claim is in progress.",
+      409
+    );
+  }
+
+  if (patch.eventDateTime) {
+    patch.eventDateTime = new Date(patch.eventDateTime).toISOString();
+  }
+
+  // Handle image replacement or removal
+  let imageChanged = false;
+  let nextImageId = report.imageId;
+  let nextImageMimeType = report.imageMimeType;
+
+  if (params.imageAction === "remove" && report.imageId) {
+    await storage.deleteImage(report.imageId);
+    nextImageId = null;
+    nextImageMimeType = null;
+    imageChanged = true;
+  } else if (params.imageAction === "replace" && params.newImage) {
+    if (report.imageId) {
+      await storage.deleteImage(report.imageId);
+    }
+    const newImgId = `img_${crypto.randomUUID()}`;
+    const nextSensitive =
+      patch.isSensitiveDocument ??
+      (patch.category === "id_cards_documents" || report.isSensitiveDocument);
+    await storage.saveImage({
+      id: newImgId,
+      ownerId: report.userId,
+      reportId: report.id,
+      mimeType: params.newImage.mimeType,
+      sizeBytes: params.newImage.sizeBytes,
+      dataBase64: params.newImage.dataBase64,
+      isSensitive: nextSensitive,
+      createdAt: new Date().toISOString(),
+    });
+    nextImageId = newImgId;
+    nextImageMimeType = params.newImage.mimeType;
+    imageChanged = true;
+  }
+
+  const matchingRelevantChanged =
+    imageChanged ||
+    (patch.itemName !== undefined && patch.itemName !== report.itemName) ||
+    (patch.category !== undefined && patch.category !== report.category) ||
+    (patch.description !== undefined &&
+      patch.description !== report.description) ||
+    (patch.color !== undefined && patch.color !== report.color) ||
+    (patch.brand !== undefined && patch.brand !== report.brand) ||
+    (patch.location !== undefined && patch.location !== report.location) ||
+    (patch.eventDateTime !== undefined &&
+      patch.eventDateTime !== report.eventDateTime);
+
+  const updatedBase =
+    (await storage.updateReport(report.id, {
+      ...patch,
+      imageId: nextImageId,
+      imageMimeType: nextImageMimeType,
+    })) ?? report;
+
+  if (!matchingRelevantChanged) {
+    return { report: updatedBase, reanalyzed: false, updatedMatches: 0 };
+  }
+
+  const intel = await runItemIntelligenceAgent({
+    report: updatedBase,
+    storage,
+    gemini,
+    workflowId,
+    forceReanalyze: true,
+  });
+
+  const detective = await runMatchDetectiveAgent({
+    sourceReport: intel.report,
+    storage,
+    gemini,
+    workflowId,
+    recalculateExisting: true,
+  });
+
+  if (detective.createdMatches.length > 0) {
+    await coordinateMatchesCreated({
+      matches: detective.createdMatches,
+      storage,
+      workflowId,
+    });
+  }
+
+  const latestReport =
+    (await storage.getReportById(report.id)) ?? intel.report;
+  return {
+    report: latestReport,
+    reanalyzed: true,
+    updatedMatches:
+      detective.createdMatches.length + detective.updatedMatches.length,
+  };
+}
+
+export async function orchestrateDeleteReport(params: {
+  reportId: string;
+  actorId: string;
+  storage?: StorageAdapter;
+}): Promise<{ deletedMatches: number }> {
+  const storage = params.storage ?? getStorage();
+  const report = await storage.getReportById(params.reportId);
+
+  if (!report) {
+    throw new WorkflowError("Report not found.", 404);
+  }
+  if (report.userId !== params.actorId) {
+    throw new WorkflowError(
+      "You are not authorized to delete another user's report.",
+      403
+    );
+  }
+
+  if (report.status === "recovered" || report.status === "approved") {
+    throw new WorkflowError(
+      "Approved and recovered reports preserve recovery history and cannot be permanently deleted. Use Archive instead.",
+      409
+    );
+  }
+
+  const linkedMatches = await storage.listMatchesByReportId(report.id);
+  for (const m of linkedMatches) {
+    const claim = await storage.getClaimByMatchId(m.id);
+    if (
+      claim &&
+      (claim.status === "verification_pending" ||
+        claim.status === "claim_review" ||
+        claim.status === "approved" ||
+        claim.status === "recovered")
+    ) {
+      throw new WorkflowError(
+        "This report has an active claim. Withdraw the report safely before deleting.",
+        409
+      );
+    }
+  }
+
+  if (report.imageId) {
+    await storage.deleteImage(report.imageId);
+  }
+  const deletedMatches = await storage.deleteMatchesByReportId(report.id);
+  await storage.deleteReport(report.id);
+
+  await storage.recordAgentEvent({
+    id: `evt_${crypto.randomUUID()}`,
+    workflowId: `wf_${crypto.randomUUID().slice(0, 8)}`,
+    agentName: "RecoveryCoordinatorAgent",
+    action: "report_deleted",
+    status: "completed",
+    summary: `Deleted report "${report.itemName}" (${report.id}) and cleaned up ${deletedMatches} linked match(es) and associated media.`,
+    relatedReportId: report.id,
+    durationMs: 5,
+    createdAt: new Date().toISOString(),
+  });
+
+  return { deletedMatches };
 }
 
 export class WorkflowError extends Error {

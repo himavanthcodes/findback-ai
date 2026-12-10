@@ -1,11 +1,22 @@
 import type { MatchWeights } from "./types";
 
+/**
+ * Normalized matching weights summing to 1.00 across all 5 orthogonal signals.
+ * Category, brand, and color are consolidated into `attributes` (never double-counted).
+ */
 export const DEFAULT_MATCH_WEIGHTS: MatchWeights = {
-  image: 0.4,
-  description: 0.3,
-  location: 0.2,
+  image: 0.35,
+  description: 0.25,
+  attributes: 0.15,
+  location: 0.15,
   time: 0.1,
 };
+
+const WEAK_PLACEHOLDER_SECRETS = new Set([
+  "replace-with-secure-random-secret-at-least-32-chars",
+  "changeme",
+  "secret",
+]);
 
 export function getAppConfig() {
   const isProd = process.env.NODE_ENV === "production";
@@ -15,16 +26,23 @@ export function getAppConfig() {
     10
   );
 
+  const rawAuthSecret = process.env.AUTH_SECRET?.trim() || "";
+  const isPlaceholder = WEAK_PLACEHOLDER_SECRETS.has(rawAuthSecret);
+  const authSecret =
+    rawAuthSecret && !isPlaceholder && rawAuthSecret.length >= 24
+      ? rawAuthSecret
+      : isProd
+        ? ""
+        : "findback-local-dev-secret-change-in-production";
+
   return {
     port: Number.parseInt(process.env.PORT || "8080", 10),
     isProd,
-    authSecret:
-      process.env.AUTH_SECRET ||
-      (isProd ? "" : "findback-local-dev-secret-change-in-production"),
+    authSecret,
     geminiApiKey: process.env.GEMINI_API_KEY?.trim() || "",
-    geminiModel: process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash",
+    geminiModel: process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite",
     geminiFallbackModel:
-      process.env.GEMINI_FALLBACK_MODEL?.trim() || "gemini-3.5-flash-lite",
+      process.env.GEMINI_FALLBACK_MODEL?.trim() || "gemini-3.8-flash",
     firebaseProjectId: process.env.FIREBASE_PROJECT_ID?.trim() || "",
     gcsBucketName: process.env.GCS_BUCKET_NAME?.trim() || "",
     allowLocalStorageInProd: process.env.ALLOW_LOCAL_STORAGE_IN_PROD === "true",
@@ -41,7 +59,8 @@ export const ALLOWED_IMAGE_MIME_TYPES = [
   "image/webp",
 ] as const;
 
-export const MAX_IMAGE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
+export const MAX_IMAGE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB upload limit before compression
+export const MAX_STORED_IMAGE_BYTES = 680 * 1024; // 680 KB raw (~907 KB base64) to stay safely under Firestore 1 MiB doc limit
 
 export const CATEGORY_LABELS: Record<string, string> = {
   electronics: "Electronics",

@@ -1,5 +1,7 @@
 import { NextResponse } from "next/server";
 import { orchestrateNewReport } from "@/lib/agents/coordinator";
+import { optimizeImageForStorage } from "@/lib/ai/image-optimizer";
+import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import { getAuthenticatedUser } from "@/lib/auth/session";
 import { sanitizeReportForViewer } from "@/lib/sanitize";
@@ -43,20 +45,27 @@ export async function GET(req: Request) {
     });
   }
 
-  // Public sanitized feed (never leaks privateCharacteristics, handoverInstructions, or sensitive images)
+  // Public sanitized feed strictly isolates demo vs real records
   const reports = await storage.listReports({
     type: typeParam === "lost" || typeParam === "found" ? typeParam : undefined,
     limit,
   });
+  const viewerIsDemo = Boolean(user?.isDemo);
+  const filtered = reports.filter(
+    (r) => !r.isArchived && Boolean(r.isDemo) === viewerIsDemo
+  );
 
   return NextResponse.json({
-    reports: reports.map((r) =>
+    reports: filtered.map((r) =>
       sanitizeReportForViewer(r, { viewerId: user?.id ?? null })
     ),
   });
 }
 
 export async function POST(req: Request) {
+  const csrfErr = verifySameOrigin(req);
+  if (csrfErr) return csrfErr;
+
   const storage = getStorage();
   const user = await getAuthenticatedUser(storage);
   if (!user) {
@@ -135,26 +144,43 @@ export async function POST(req: Request) {
       );
     }
 
-    const buf = Buffer.from(data.image.dataBase64, "base64");
-    imageId = `img_${crypto.randomUUID()}`;
-    imageMimeType = data.image.mimeType;
+    try {
+      const optimized = await optimizeImageForStorage(
+        data.image.dataBase64,
+        data.image.mimeType
+      );
+      imageId = `img_${crypto.randomUUID()}`;
+      imageMimeType = optimized.mimeType;
 
-    const imageRecord: ImageRecord = {
-      id: imageId,
-      ownerId: user.id,
-      reportId,
-      mimeType: data.image.mimeType,
-      sizeBytes: buf.length,
-      dataBase64: data.image.dataBase64,
-      isSensitive: isSensitiveDocument,
-      createdAt: now,
-    };
-    await storage.saveImage(imageRecord);
+      const imageRecord: ImageRecord = {
+        id: imageId,
+        ownerId: user.id,
+        reportId,
+        mimeType: optimized.mimeType,
+        sizeBytes: optimized.optimizedBytes,
+        dataBase64: optimized.dataBase64,
+        isSensitive: isSensitiveDocument,
+        createdAt: now,
+      };
+      await storage.saveImage(imageRecord);
+    } catch (err) {
+      return NextResponse.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : "Failed to store uploaded image safely.",
+        },
+        { status: 400 }
+      );
+    }
   }
 
   const report: ReportRecord = {
     id: reportId,
     userId: user.id,
+    isDemo: Boolean(user.isDemo),
+    isArchived: false,
     type: data.type,
     itemName: data.itemName,
     category: data.category,

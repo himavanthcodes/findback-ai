@@ -24,6 +24,8 @@ export function sanitizeReportForViewer(
   return {
     id: report.id,
     userId: report.userId,
+    isDemo: Boolean(report.isDemo),
+    isArchived: Boolean(report.isArchived),
     type: report.type,
     itemName: report.itemName,
     category: report.category,

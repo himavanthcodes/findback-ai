@@ -1,45 +1,46 @@
 # FindBack AI — Project Status
 
 **Last Updated:** 2026-12-10  
-**Current Phase:** Live Gemini Multimodal Troubleshooting & Optimization Complete
+**Current Phase:** Master Prompt 2 — Final Optimization, Security, Report Management, Testing & Deployment Readiness Complete
 
 ## Completed Milestones
 
-- [x] **Phase 1 — Foundation, Auth & Storage Abstraction:** Next.js 16.5 App Router + TypeScript + Tailwind CSS v4 initialized; `StorageAdapter` created with `LocalJsonStorageAdapter` and `FirestoreStorageAdapter` (`google-auth-library` + optional GCS); HMAC-SHA256 `HttpOnly` session auth, `scrypt` password hashing, rate limiting, and prompt-injection/magic-byte input validation implemented.
-- [x] **Phase 2 — Lost & Found Reporting APIs:** `POST/GET /api/reports`, `POST /api/reports/[id]/retry`, and `GET /api/images/[id]` with strict privacy redaction (`privateCharacteristics`, `handoverInstructions`, sensitive ID/document images).
-- [x] **Phase 3 — Gemini Provider & Multi-Agent Pipeline (Hardened & Live-Verified):**
-  - Diagnosed 74–93s blocking behavior: `@google/genai` SDK default internal retries on `429` daily Free Tier quota exhaustion (`gemini-3.8-flash` 20 RPD limit) combined with raw ~2.5 MB PNG uploads (`~55s` raw transfer vs `~2.5s` compressed).
-  - Configured `retries: { strategy: "none" }`, `timeout_ms`, `AbortSignal.timeout`, per-model cooldown circuit breaker for instant fallback to `gemini-3.5-flash-lite`, sanitized server-side error logging, and client `<canvas>` + server `sharp` image optimization (`max 1024px WebP`).
-  - Added in-place match recalculation on reanalysis (`MatchDetectiveAgent`) without duplicate matches or notifications, clear UI distinction between missing photos / unavailable AI / completed image comparison, transparent math score breakdown (`Base Weighted Score + Category Bonus + Brand/Color Bonus = Overall Score`), and accurate sensitive-document classification.
-- [x] **Phase 4 — Verification, Notifications & Recovery Lifecycle:** Claim initiation, private-evidence Q&A generation & server evaluation, attempt limits, persistent notifications, and guarded state transitions preventing duplicate recovery.
-- [x] **Phase 5 — Accessible Responsive Frontend:** All 9 required views (`/`, `/report/lost`, `/report/found`, `/reports`, `/matches`, `/verify`, `/notifications`, `/claims`, `/agents`, plus `/auth`) connected to live APIs with WCAG 2.2 AA semantics.
-- [x] **Phase 6 — Automated Tests & Live Verification:** All unit, integration, E2E, production build, and live Gemini multimodal checks passed.
-
-## Selected Architecture
-
-- **Framework:** Next.js 16.5.1 (App Router, `output: "standalone"` enabled on Linux/Cloud Run, `PORT=8080`).
-- **AI:** `@google/genai` Interactions API (`gemini-3.8-flash` primary with instant cooldown fallback to `gemini-3.5-flash-lite`) + `sharp` image compression + Zod validation + deterministic fallback.
-- **Persistence:** `StorageAdapter` switching cleanly between `FirestoreStorageAdapter` (+ optional GCS image storage) when `FIREBASE_PROJECT_ID` is set and `LocalJsonStorageAdapter` for local dev/testing.
+- [x] **P0 — Production Persistence & Cloud Run Readiness:**
+  - Verified live Firestore Native (`findback-ai-4163a`, `asia-south1`) persistence and restart-safe recovery workflow (`tests/integration/firestore-smoke.test.ts`).
+  - Replaced full-collection Firestore scans with targeted single-field `:runQuery` queries, added optimistic concurrency preconditions (`currentDocument.updateTime`), and enforced `< 680 KB` compressed inline image limits (`< 1 MiB` Firestore document safety).
+  - Hardened `getStorage()` to fail closed in production if `FIREBASE_PROJECT_ID` is unset, added `storage.ping()` to `/api/health`, rate-limited `/api/health?checkAi=true`, added `.dockerignore`, and fixed `Dockerfile` (`node:22-slim`, `public/`, `sharp` compatibility).
+- [x] **P0 — Security, Matching Accuracy & Verification Quality:**
+  - Added same-origin CSRF guard (`src/lib/auth/csrf.ts`), demo/real cohort isolation (`isDemo`), strong production `AUTH_SECRET` enforcement, and `zod@^4.6.7` upgrade resolving high-severity dependency advisory.
+  - Replaced additive bonus inflation with strictly normalized `[0, 1]` weights (`Image 35% / Description 25% / Attributes 15% / Location 15% / Time 10%`) and explicit contradiction penalties.
+  - Upgraded Ownership Verification to ask 1–3 non-leading, non-repetitive questions proportional to independent clues, evaluate vague/public-echo answers conservatively, and escalate thin evidence.
+- [x] **P1 — My Reports Management & Expanded Testing:**
+  - Added `GET/PATCH/DELETE /api/reports/[id]` supporting report editing, image replacement/removal, conditional reanalysis without duplicate matches/notifications, safe withdrawal of active-claim reports, archiving of recovered reports, and authorized deletion cleanup.
+  - Added search, type/category/status filtering, sorting, edit modal, and accessible delete confirmation `<dialog>` in `src/app/reports/page.tsx`.
+  - Expanded test suite to 30 Vitest unit/integration tests + 2 Playwright E2E/accessibility tests.
+- [x] **P2 — Premium UI/UX & Accessibility Upgrade:**
+  - Redesigned homepage with 2-column hero ("Lost doesn't mean gone."), illustrative SVG/CSS workflow preview, non-blocking skeleton metrics with retry, connected 4-agent pipeline, and 6-stage lifecycle timeline.
+  - Upgraded `/matches` with side-by-side comparison and transparent score math, `/verify` with progress bar & attempt meter, `/claims` with 6-stage progress bar, `/auth` with isolated demo box, and `/agents` with expandable telemetry.
 
 ## Actual Test Results
 
 - `pnpm typecheck` (`tsc --noEmit`): **Passed** (0 errors).
 - `pnpm lint` (`eslint`): **Passed** (0 errors, 0 warnings).
-- `pnpm test` (`vitest run`): **Passed** — 3 test files, **15/15 tests passed** (`tests/unit/scoring.test.ts` 8 tests, `tests/unit/gemini.test.ts` 5 tests, `tests/integration/workflow.test.ts` 2 tests).
-- `pnpm build` (`next build`): **Passed** — all 26 routes compiled and optimized cleanly.
-- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **Passed** — **1/1 E2E test passed** in Chromium (`6.6s`).
-- **Live Gemini Multimodal Verification:** Reanalyzed existing Found Sony Headphones report (`rep_8cc97fc2-fcb5-4f3d-a9f4-353026e4ee4e`) + recalculated existing match (`match_d13e0956-9672-455b-ae4b-fc234142de92`) against live Gemini API in **5,499 ms** (~5.5s total for both item extraction and dual-image visual comparison via `gemini-3.5-flash-lite`, updating `imageComparisonStatus: "completed"`, `factorScores.image: 1`, `isSensitiveDocument: false`, and `updatedMatches: 1` with zero duplicate matches or notifications).
+- `pnpm test` (`vitest run`): **29 passed | 1 skipped (live Firestore test gated by env)** across 5+1 files (`tests/unit/scoring.test.ts` 12 tests, `tests/unit/verification-and-security.test.ts` 7 tests, `tests/unit/gemini.test.ts` 5 tests, `tests/integration/workflow.test.ts` 2 tests, `tests/integration/report-management.test.ts` 3 tests).
+- `RUN_LIVE_FIRESTORE_TEST=true vitest run tests/integration/firestore-smoke.test.ts`: **1/1 passed** (`25.4s` against live Firestore `findback-ai-4163a` in `asia-south1`).
+- `pnpm build` (`next build`): **Passed** (all routes compiled cleanly).
+- `pnpm exec playwright test` (`tests/e2e/recovery-flow.spec.ts`): **2/2 passed** (`8.4s` in Chromium).
+- `pnpm audit --prod`: **0 high/critical vulnerabilities** (1 moderate transitive advisory in `google-auth-library > gaxios > uuid`).
 
 ## Known Blockers & Limitations
 
-- **Gemini Free Tier Quota on `gemini-3.8-flash`:** `gemini-3.8-flash` is limited to 20 requests/day on the Free Tier (`429 Rate limit exceeded`). The provider now detects this immediately, puts `gemini-3.8-flash` in cooldown, and routes through `gemini-3.5-flash-lite` cleanly without 74–93s blocking. No secondary provider (e.g., Groq Vision) is needed since `gemini-3.5-flash-lite` reliably handles both multimodal extraction and dual-image comparison in ~2.5s.
-- **Production Persistence:** `FIREBASE_PROJECT_ID` is not set locally; the app uses `LocalJsonStorageAdapter` (`.local-data/findback-db.json`) for local dev/tests. Cloud Run deployment requires configuring `FIREBASE_PROJECT_ID` (and optionally `GCS_BUCKET_NAME`) for persistent storage across container restarts.
+- **Cloud Run Billing / API Enablement:** `findback-ai-4163a` currently has `billingEnabled: false` and `run.googleapis.com` disabled; live Cloud Run deployment awaits billing/credits activation.
+- **Previously Exposed Local Keys:** Any Gemini key previously used during local testing should be rotated in Google AI Studio and injected via Cloud Run Secret Manager before public deployment.
 
 ## Current Git Checkpoint
 
-- Branch: `main`
+- Branch: `main` (updating with Master Prompt 2 commit next).
 
 ## Next Priority
 
-1. Optionally set `GEMINI_MODEL=gemini-3.5-flash-lite` in `.env.local` if Free Tier quota on `gemini-3.8-flash` remains exhausted during local testing, or upgrade tier for higher `gemini-3.8-flash` RPD.
-2. Configure `FIREBASE_PROJECT_ID` and deploy to Google Cloud Run when ready for Master Prompt 2 / 3.
+1. Activate billing/credits on `findback-ai-4163a`, enable Cloud Run APIs, rotate `GEMINI_API_KEY` + generate fresh `AUTH_SECRET`, and execute the `gcloud run deploy` command in `README.md`.
+2. Proceed to Master Prompt 3 after evaluating the live Cloud Run deployment.

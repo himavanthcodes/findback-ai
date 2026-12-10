@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
+import { verifySameOrigin } from "@/lib/auth/csrf";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import {
   attachSessionCookie,
@@ -13,6 +14,9 @@ const demoSchema = z.object({
 });
 
 export async function POST(req: Request) {
+  const csrfErr = verifySameOrigin(req);
+  if (csrfErr) return csrfErr;
+
   const ip = req.headers.get("x-forwarded-for") || "local";
   const limit = checkRateLimit(`auth:demo:${ip}`, 30, 60_000);
   if (!limit.allowed) {

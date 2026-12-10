@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 :root {
-  --navy-950: #09172e;
-  --navy-900: #0f2544;
-  --navy-800: #173660;
+  --navy-950: #071429;
+  --navy-900: #0b1d3a;
+  --navy-800: #15315b;
   --teal-700: #0f766e;
   --teal-600: #0d9488;
   --teal-50: #f0fdfa;
@@ -14,12 +14,15 @@
   --border: #cbd5e1;
 }
 
+html,
 body {
+  max-width: 100%;
+  overflow-x: clip;
   background-color: var(--surface);
   color: var(--text-primary);
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
     "Helvetica Neue", Arial, sans-serif;
-  line-height: 1.5;
+  line-height: 1.55;
 }
 
 :where(a, button, input, select, textarea, summary):focus-visible {
@@ -32,7 +35,7 @@ body {
   top: -100px;
   left: 1rem;
   z-index: 100;
-  background: #0f2544;
+  background: #0b1d3a;
   color: #ffffff;
   padding: 0.75rem 1.25rem;
   border-radius: 0.5rem;
@@ -54,6 +57,18 @@ body {
   padding: 0 !important;
   border: 0 !important;
   white-space: nowrap !important;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(7, 20, 41, 0.55);
+  backdrop-filter: blur(2px);
 }
 
 @media (prefers-reduced-motion: reduce) {

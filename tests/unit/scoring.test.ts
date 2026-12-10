@@ -45,14 +45,14 @@ function makeReport(overrides: Partial<ReportRecord>): ReportRecord {
   };
 }
 
-describe("Match scoring & missing image handling", () => {
-  it("uses full 40/30/20/10 weights when image similarity is provided", () => {
+describe("Normalized match scoring & anti-inflation", () => {
+  it("keeps weights strictly normalized to 1.00 when image similarity is present", () => {
     const lost = makeReport({ id: "lost_1", userId: "u1", type: "lost" });
     const found = makeReport({
       id: "found_1",
       userId: "u2",
       type: "found",
-      eventDateTime: "2026-12-10T12:00:00.000Z",
+      eventDateTime: "2026-12-10T11:30:00.000Z",
     });
 
     const res = computeMatchScore({
@@ -62,17 +62,106 @@ describe("Match scoring & missing image handling", () => {
     });
 
     expect(res.factorScores.image).toBe(0.9);
-    expect(res.weightsUsed).toEqual({
-      image: 0.4,
-      description: 0.3,
-      location: 0.2,
-      time: 0.1,
-    });
+    expect(res.factorScores.categoryBonus).toBe(0);
+    expect(res.factorScores.brandColorBonus).toBe(0);
+    const weightSum =
+      res.weightsUsed.image +
+      res.weightsUsed.description +
+      (res.weightsUsed.attributes ?? 0) +
+      res.weightsUsed.location +
+      res.weightsUsed.time;
+    expect(weightSum).toBeCloseTo(1, 3);
+    expect(res.overallScore).toBeCloseTo(
+      (res.factorScores.weightedBaseScore ?? 0) -
+        (res.factorScores.contradictionPenalty ?? 0),
+      4
+    );
     expect(res.overallScore).toBeGreaterThan(0.85);
-    expect(res.disclaimer.toLowerCase()).toContain("does not prove or verify ownership");
+    expect(res.disclaimer.toLowerCase()).toContain("never verify");
   });
 
-  it("re-normalizes weights and never invents image similarity when image is missing", () => {
+  it("scores similar items from different angles moderately high without exceeding 1.0", () => {
+    const lost = makeReport({ id: "lost_1", userId: "u1", type: "lost" });
+    const found = makeReport({
+      id: "found_1",
+      userId: "u2",
+      type: "found",
+      description: "Black Sony wireless headphones found on study table",
+      eventDateTime: "2026-12-10T11:00:00.000Z",
+    });
+
+    const res = computeMatchScore({
+      lostReport: lost,
+      foundReport: found,
+      imageSimilarity: 0.78,
+    });
+    expect(res.overallScore).toBeGreaterThan(0.7);
+    expect(res.overallScore).toBeLessThanOrEqual(1);
+  });
+
+  it("penalizes contradictory brand, color, and different items in the same category", () => {
+    const lost = makeReport({
+      id: "lost_sony",
+      userId: "u1",
+      type: "lost",
+      itemName: "Sony Headphones",
+      brand: "Sony",
+      color: "Black",
+      description: "Black Sony over-ear wireless headphones",
+      location: "Main Library",
+    });
+    const foundDifferent = makeReport({
+      id: "found_apple",
+      userId: "u2",
+      type: "found",
+      itemName: "Apple iPad Charger",
+      brand: "Apple",
+      color: "White",
+      description: "White Apple USB-C power adapter brick",
+      location: "Chemistry Lab",
+      eventDateTime: "2026-12-10T14:00:00.000Z",
+    });
+
+    const res = computeMatchScore({
+      lostReport: lost,
+      foundReport: foundDifferent,
+      imageSimilarity: null,
+    });
+
+    expect(res.factorScores.contradictionPenalty).toBeGreaterThanOrEqual(0.25);
+    expect(res.overallScore).toBeLessThan(0.35);
+  });
+
+  it("distinguishes same brand/color different items from true matches", () => {
+    const lost = makeReport({
+      id: "lost_headphones",
+      userId: "u1",
+      type: "lost",
+      itemName: "Sony WH-1000XM5 Headphones",
+      brand: "Sony",
+      color: "Black",
+      description: "Matte black over-ear wireless headphones in travel case",
+    });
+    const foundSameBrandDifferentItem = makeReport({
+      id: "found_camera",
+      userId: "u2",
+      type: "found",
+      itemName: "Sony Alpha Mirrorless Camera Lens Cap",
+      brand: "Sony",
+      color: "Black",
+      description: "Black 55mm camera lens cap and tripod mount",
+      location: "Engineering Hall",
+    });
+
+    const res = computeMatchScore({
+      lostReport: lost,
+      foundReport: foundSameBrandDifferentItem,
+      imageSimilarity: null,
+    });
+    expect(res.overallScore).toBeLessThan(0.52);
+  });
+
+  it("re-normalizes weights cleanly when image is missing", () => {
     const lost = makeReport({ id: "lost_1", userId: "u1", type: "lost" });
     const found = makeReport({
       id: "found_1",
@@ -91,10 +180,40 @@ describe("Match scoring & missing image handling", () => {
     expect(res.weightsUsed.image).toBe(0);
     const weightSum =
       res.weightsUsed.description +
+      (res.weightsUsed.attributes ?? 0) +
       res.weightsUsed.location +
       res.weightsUsed.time;
     expect(weightSum).toBeCloseTo(1, 3);
     expect(res.overallScore).toBeGreaterThan(0.7);
+  });
+
+  it("does not let identical images override incompatible timeline & contradictory metadata", () => {
+    const lost = makeReport({
+      id: "lost_1",
+      userId: "u1",
+      type: "lost",
+      brand: "Sony",
+      color: "Black",
+      location: "Main Library",
+      eventDateTime: "2026-12-10T15:00:00.000Z",
+    });
+    const found = makeReport({
+      id: "found_1",
+      userId: "u2",
+      type: "found",
+      brand: "Bose",
+      color: "Silver",
+      location: "Sports Stadium",
+      eventDateTime: "2026-12-08T08:00:00.000Z",
+    });
+
+    const res = computeMatchScore({
+      lostReport: lost,
+      foundReport: found,
+      imageSimilarity: 1.0,
+    });
+    expect(res.factorScores.contradictionPenalty).toBeGreaterThanOrEqual(0.35);
+    expect(res.overallScore).toBeLessThan(0.52);
   });
 });
 

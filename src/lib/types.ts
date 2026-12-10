@@ -48,6 +48,7 @@ export interface PublicUser {
   email: string;
   name: string;
   campusRole: "student" | "staff" | "admin";
+  isDemo?: boolean;
 }
 
 export interface ItemAttributes {
@@ -78,6 +79,8 @@ export interface ImageRecord {
 export interface ReportRecord {
   id: string;
   userId: string;
+  isDemo?: boolean;
+  isArchived?: boolean;
   type: ReportType;
   itemName: string;
   category: ItemCategory;
@@ -105,6 +108,8 @@ export interface ReportRecord {
 export interface SanitizedReport {
   id: string;
   userId: string;
+  isDemo?: boolean;
+  isArchived?: boolean;
   type: ReportType;
   itemName: string;
   category: ItemCategory;
@@ -133,9 +138,11 @@ export interface SanitizedReport {
 export interface MatchFactorScores {
   image: number | null;
   description: number;
+  attributes?: number;
   location: number;
   time: number;
   weightedBaseScore?: number;
+  contradictionPenalty?: number;
   categoryBonus: number;
   brandColorBonus: number;
 }
@@ -149,6 +156,7 @@ export type ImageComparisonStatus =
 export interface MatchWeights {
   image: number;
   description: number;
+  attributes?: number;
   location: number;
   time: number;
 }
@@ -169,6 +177,7 @@ export interface MatchRecord {
   foundReportId: string;
   lostUserId: string;
   foundUserId: string;
+  isDemo?: boolean;
   overallScore: number;
   factorScores: MatchFactorScores;
   weightsUsed: MatchWeights;
@@ -199,6 +208,7 @@ export interface VerificationEvaluation {
   recommendation: VerificationRecommendation;
   confidenceBand: "high" | "medium" | "low";
   matchRatio: number;
+  insufficientEvidence?: boolean;
   reviewerSummary: string;
   evaluatedBy: "gemini" | "deterministic";
   evaluatedAt: string;

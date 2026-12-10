@@ -125,6 +125,39 @@ export const submitVerificationAnswersSchema = z.object({
     .min(1, "At least one answer is required."),
 });
 
+export const updateReportSchema = z.object({
+  action: z.enum(["edit", "withdraw", "archive"]).default("edit"),
+  itemName: z
+    .string()
+    .trim()
+    .min(2, "Item name must be at least 2 characters.")
+    .max(100)
+    .optional(),
+  category: itemCategorySchema.optional(),
+  description: z
+    .string()
+    .trim()
+    .min(10, "Description must be at least 10 characters.")
+    .max(1500)
+    .optional(),
+  color: z.string().trim().min(2).max(50).optional(),
+  brand: z.string().trim().max(60).optional(),
+  location: z.string().trim().min(3).max(160).optional(),
+  eventDateTime: z
+    .string()
+    .trim()
+    .refine((val) => !Number.isNaN(Date.parse(val)), {
+      message: "Please provide a valid date and time.",
+    })
+    .optional(),
+  additionalInfo: z.string().trim().max(600).optional(),
+  privateCharacteristics: z.string().trim().min(5).max(1000).optional(),
+  handoverInstructions: z.string().trim().min(5).max(500).optional(),
+  isSensitiveDocument: z.boolean().optional(),
+  imageAction: z.enum(["keep", "remove", "replace"]).default("keep"),
+  image: imageUploadSchema.nullable().optional(),
+});
+
 export const claimDecisionSchema = z.object({
   action: z.enum(["approve", "reject", "recover", "cancel"]),
   decisionNote: z.string().trim().max(400).optional(),

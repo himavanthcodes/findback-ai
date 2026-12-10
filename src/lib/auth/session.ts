@@ -74,6 +74,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
     email: user.email,
     name: user.name,
     campusRole: user.campusRole,
+    isDemo: Boolean(user.isDemo),
   };
 }
 

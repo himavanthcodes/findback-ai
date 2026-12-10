@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertCircle,
+  CameraOff,
   Info,
   Loader2,
   Lock,
@@ -93,7 +94,7 @@ export default function MatchesPage() {
 
   if (!user) {
     return (
-      <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-sm">
+      <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
         <h1 className="text-2xl font-bold text-slate-900">AI Matches</h1>
         <p className="mt-2 text-sm text-slate-600">
           Sign in to review potential matches detected by the Match Detective
@@ -101,7 +102,7 @@ export default function MatchesPage() {
         </p>
         <Link
           href="/auth"
-          className="mt-4 inline-flex min-h-[44px] items-center rounded-xl bg-[#0f2544] px-5 py-2.5 text-sm font-semibold text-white"
+          className="mt-4 inline-flex min-h-[44px] items-center rounded-xl bg-[#0b1d3a] px-5 py-2.5 text-sm font-semibold text-white"
         >
           Go to Sign In
         </Link>
@@ -116,8 +117,8 @@ export default function MatchesPage() {
           AI Matches
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Explainable similarity scores across visual attributes, descriptions,
-          locations, and timestamps.
+          Side-by-side comparison with normalized multimodal similarity weights
+          and transparent score math.
         </p>
       </div>
 
@@ -127,10 +128,10 @@ export default function MatchesPage() {
       >
         <Info className="mt-0.5 h-5 w-5 shrink-0 text-sky-700" aria-hidden="true" />
         <p>
-          <strong>Important:</strong> An AI matching score reflects similarity
-          between reports—it never proves ownership or authorizes item
-          handover. Every claim requires server-side ownership verification and
-          human finder confirmation.
+          <strong>Important:</strong> An AI similarity score—even with identical
+          or near-identical photos—never proves ownership or authorizes item
+          handover. Ownership verification and human finder confirmation remain
+          mandatory.
         </p>
       </div>
 
@@ -140,7 +141,7 @@ export default function MatchesPage() {
           className="flex items-center gap-2 rounded-xl border border-rose-300 bg-rose-50 p-4 text-sm text-rose-900"
         >
           <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-          {error}
+          <span>{error}</span>
         </div>
       )}
 
@@ -155,7 +156,7 @@ export default function MatchesPage() {
           </p>
         </div>
       ) : (
-        <div className="space-y-5">
+        <div className="space-y-6">
           {items.map(({ match, role, lostReport, foundReport, claim }) => {
             const pct = Math.round(match.overallScore * 100);
             const bothHaveImages = Boolean(
@@ -164,8 +165,10 @@ export default function MatchesPage() {
 
             let imageValueLabel = "No Photo";
             let imageStatusDetail = "Excluded (missing photo)";
+            let imageProgressPct = 0;
             if (match.factorScores.image !== null) {
-              imageValueLabel = `${Math.round(match.factorScores.image * 100)}%`;
+              imageProgressPct = Math.round(match.factorScores.image * 100);
+              imageValueLabel = `${imageProgressPct}%`;
               imageStatusDetail = "Visual AI compared";
             } else if (bothHaveImages) {
               if (match.imageComparisonStatus === "ai_unavailable") {
@@ -174,13 +177,17 @@ export default function MatchesPage() {
                   "Both photos attached; visual AI unavailable";
               } else if (match.imageComparisonStatus === "skipped_low_text") {
                 imageValueLabel = "Skipped";
-                imageStatusDetail = "Below text pre-filter threshold";
+                imageStatusDetail = "Below pre-filter threshold";
               } else {
                 imageValueLabel = "Not Compared";
                 imageStatusDetail =
-                  "Both photos attached; retry AI analysis in My Reports";
+                  "Both photos attached; recalculate in My Reports";
               }
             }
+
+            const hasAttrFactor =
+              typeof match.factorScores.attributes === "number" &&
+              typeof match.weightsUsed.attributes === "number";
 
             const weightedBase =
               match.factorScores.weightedBaseScore ??
@@ -189,14 +196,21 @@ export default function MatchesPage() {
                   (match.factorScores.image ?? 0) * match.weightsUsed.image +
                   match.factorScores.description *
                     match.weightsUsed.description +
+                  (match.factorScores.attributes ?? 0) *
+                    (match.weightsUsed.attributes ?? 0) +
                   match.factorScores.location * match.weightsUsed.location +
                   match.factorScores.time * match.weightsUsed.time
                 ).toFixed(4)
               );
             const basePct = Math.round(weightedBase * 100);
-            const catPct = Math.round(match.factorScores.categoryBonus * 100);
-            const brandColorPct = Math.round(
-              match.factorScores.brandColorBonus * 100
+            const penaltyPct = Math.round(
+              (match.factorScores.contradictionPenalty ?? 0) * 100
+            );
+            const legacyCatPct = Math.round(
+              (match.factorScores.categoryBonus ?? 0) * 100
+            );
+            const legacyBrandPct = Math.round(
+              (match.factorScores.brandColorBonus ?? 0) * 100
             );
 
             const factors = [
@@ -205,45 +219,63 @@ export default function MatchesPage() {
                 valueLabel: imageValueLabel,
                 detail: imageStatusDetail,
                 weight: match.weightsUsed.image,
+                progress: imageProgressPct,
               },
               {
-                label: "Description Similarity",
+                label: "Description",
                 valueLabel: `${Math.round(
                   match.factorScores.description * 100
                 )}%`,
-                detail: "Text & extracted attributes",
+                detail: "Semantic text overlap",
                 weight: match.weightsUsed.description,
+                progress: Math.round(match.factorScores.description * 100),
               },
+              ...(hasAttrFactor
+                ? [
+                    {
+                      label: "Attributes",
+                      valueLabel: `${Math.round(
+                        (match.factorScores.attributes ?? 0) * 100
+                      )}%`,
+                      detail: "Category, brand & color",
+                      weight: match.weightsUsed.attributes ?? 0,
+                      progress: Math.round(
+                        (match.factorScores.attributes ?? 0) * 100
+                      ),
+                    },
+                  ]
+                : []),
               {
-                label: "Location Compatibility",
+                label: "Location",
                 valueLabel: `${Math.round(match.factorScores.location * 100)}%`,
-                detail: "Campus zone & proximity",
+                detail: "Campus proximity",
                 weight: match.weightsUsed.location,
+                progress: Math.round(match.factorScores.location * 100),
               },
               {
-                label: "Timestamp Alignment",
+                label: "Timestamp",
                 valueLabel: `${Math.round(match.factorScores.time * 100)}%`,
-                detail: "Chronological plausibility",
+                detail: "Chronological fit",
                 weight: match.weightsUsed.time,
+                progress: Math.round(match.factorScores.time * 100),
               },
             ];
 
             return (
               <article
                 key={match.id}
-                className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
+                className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs"
               >
                 <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div>
+                  <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1 rounded-full bg-[#0f2544] px-3 py-1 text-xs font-bold text-white">
-                        <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-[#0b1d3a] px-3 py-1 text-xs font-bold text-white">
+                        <Sparkles className="h-3.5 w-3.5 text-teal-300" aria-hidden="true" />
                         {pct}% Similarity Score
                       </span>
                       <StatusBadge status={match.status} />
                       <span className="text-xs font-medium text-slate-500">
-                        Your role:{" "}
-                        {role === "owner" ? "Lost Item Owner" : "Finder"}
+                        Role: {role === "owner" ? "Lost Item Owner" : "Finder"}
                       </span>
                     </div>
                     <h2 className="mt-2 text-lg font-bold text-slate-900">
@@ -287,11 +319,54 @@ export default function MatchesPage() {
                   )}
                 </div>
 
-                <p className="mt-3 text-sm text-slate-700">
-                  {match.explanation}
-                </p>
+                {/* Side-by-side comparison */}
+                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                  {[
+                    { title: "Lost Report", report: lostReport },
+                    { title: "Found Report", report: foundReport },
+                  ].map(({ title, report }) => (
+                    <div
+                      key={title}
+                      className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-slate-50 p-4"
+                    >
+                      <div className="flex items-center justify-between text-xs font-bold text-slate-800">
+                        <span>{title}</span>
+                        <span className="text-slate-500">
+                          {report?.location || "Unknown"}
+                        </span>
+                      </div>
 
-                <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                      {report?.imageUrl ? (
+                        <img
+                          src={report.imageUrl}
+                          alt={`${title}: ${report.itemName}`}
+                          className="h-40 w-full rounded-lg border border-slate-200 bg-white object-cover"
+                        />
+                      ) : report?.imageRestricted ? (
+                        <div className="flex h-28 flex-col items-center justify-center rounded-lg border border-amber-200 bg-amber-50 px-3 text-center text-xs text-amber-900">
+                          <Lock className="mb-1 h-5 w-5" aria-hidden="true" />
+                          Sensitive document image restricted until approval
+                        </div>
+                      ) : (
+                        <div className="flex h-28 flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 bg-white px-3 text-center text-xs text-slate-500">
+                          <CameraOff className="mb-1 h-5 w-5" aria-hidden="true" />
+                          No photograph attached
+                        </div>
+                      )}
+
+                      <p className="text-xs text-slate-700">
+                        {report?.description || "Report unavailable"}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Factor bars */}
+                <div
+                  className={`mt-4 grid gap-3 sm:grid-cols-2 ${
+                    factors.length >= 5 ? "lg:grid-cols-5" : "lg:grid-cols-4"
+                  }`}
+                >
                   {factors.map((f) => (
                     <div
                       key={f.label}
@@ -299,12 +374,21 @@ export default function MatchesPage() {
                     >
                       <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
                         <span>{f.label}</span>
-                        <span>Weight {(f.weight * 100).toFixed(0)}%</span>
+                        <span>Wt {(f.weight * 100).toFixed(0)}%</span>
                       </div>
                       <p className="mt-1 text-base font-bold text-slate-900">
                         {f.valueLabel}
                       </p>
-                      <p className="mt-0.5 text-[11px] text-slate-500">
+                      <div
+                        className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200"
+                        aria-hidden="true"
+                      >
+                        <div
+                          className="h-full rounded-full bg-[#0d9488]"
+                          style={{ width: `${Math.min(100, f.progress)}%` }}
+                        />
+                      </div>
+                      <p className="mt-1 text-[11px] text-slate-500">
                         {f.detail}
                       </p>
                     </div>
@@ -316,41 +400,34 @@ export default function MatchesPage() {
                     Score Breakdown:
                   </span>
                   <span>Weighted Factors: {basePct}%</span>
-                  <span aria-hidden="true">+</span>
-                  <span>Category Match: +{catPct}%</span>
-                  <span aria-hidden="true">+</span>
-                  <span>Brand &amp; Color: +{brandColorPct}%</span>
+                  {penaltyPct > 0 && (
+                    <>
+                      <span aria-hidden="true">−</span>
+                      <span className="font-medium text-rose-800">
+                        Contradiction Penalty: {penaltyPct}%
+                      </span>
+                    </>
+                  )}
+                  {(legacyCatPct > 0 || legacyBrandPct > 0) && (
+                    <>
+                      <span aria-hidden="true">+</span>
+                      <span>
+                        Legacy Bonuses: +{legacyCatPct + legacyBrandPct}%
+                      </span>
+                    </>
+                  )}
                   <span aria-hidden="true">=</span>
-                  <strong className="font-bold text-[#0f2544]">
+                  <strong className="font-bold text-[#0b1d3a]">
                     {pct}% Overall Similarity
                   </strong>
                 </div>
 
-                <div className="mt-4 grid gap-4 border-t border-slate-100 pt-4 sm:grid-cols-2">
-                  <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
-                    <p className="font-bold text-slate-900">Lost Report</p>
-                    <p className="mt-1">{lostReport?.description}</p>
-                    <p className="mt-1 text-slate-500">
-                      Location: {lostReport?.location}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl bg-slate-50 p-3 text-xs text-slate-700">
-                    <p className="font-bold text-slate-900">Found Report</p>
-                    <p className="mt-1">{foundReport?.description}</p>
-                    <p className="mt-1 text-slate-500">
-                      Location: {foundReport?.location}
-                    </p>
-                    {foundReport?.imageRestricted && (
-                      <p className="mt-2 inline-flex items-center gap-1 font-semibold text-amber-800">
-                        <Lock className="h-3.5 w-3.5" aria-hidden="true" />
-                        Sensitive document image protected until claim approval
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                <p className="mt-3 text-xs text-slate-500">{match.disclaimer}</p>
+                <p className="mt-2.5 text-xs text-slate-600">
+                  {match.explanation}
+                </p>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  {match.disclaimer}
+                </p>
               </article>
             );
           })}

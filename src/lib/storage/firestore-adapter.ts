@@ -1,4 +1,5 @@
 import { GoogleAuth } from "google-auth-library";
+import { MAX_STORED_IMAGE_BYTES } from "../config";
 import type {
   AgentEventRecord,
   ClaimRecord,
@@ -10,10 +11,16 @@ import type {
 } from "../types";
 import type { ReportFilter, StorageAdapter, StorageDiagnostics } from "./types";
 
+interface FirestoreDoc {
+  name?: string;
+  updateTime?: string;
+  fields?: { payload?: { stringValue?: string } };
+}
+
 /**
- * Lightweight Google Cloud Firestore REST adapter using official google-auth-library.
- * Works seamlessly on Google Cloud Run (ADC) and Vercel (service account credentials)
- * without requiring heavy native gRPC binaries.
+ * Google Cloud Firestore REST adapter using official google-auth-library.
+ * Uses targeted single-field structured queries (zero composite index dependencies),
+ * optimistic concurrency preconditions on critical updates, and 1 MiB inline image bounds.
  */
 export class FirestoreStorageAdapter implements StorageAdapter {
   private readonly projectId: string;
@@ -42,6 +49,25 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     };
   }
 
+  async ping(): Promise<{ ok: boolean; detail: string }> {
+    try {
+      const url = `${this.baseDocUrl}/users?pageSize=1`;
+      await this.requestJson(url);
+      return {
+        ok: true,
+        detail: `Firestore reachable (project: ${this.projectId}).`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        detail:
+          err instanceof Error
+            ? err.message
+            : "Firestore connectivity check failed.",
+      };
+    }
+  }
+
   private get baseDocUrl(): string {
     return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
       this.projectId
@@ -54,15 +80,14 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     const token =
       typeof tokenResponse === "string" ? tokenResponse : tokenResponse?.token;
     if (!token) {
-      throw new Error("Unable to acquire Google Cloud access token for Firestore.");
+      throw new Error(
+        "Unable to acquire Google Cloud access token for Firestore."
+      );
     }
     return token;
   }
 
-  private async requestJson<T>(
-    url: string,
-    init?: RequestInit
-  ): Promise<T> {
+  private async requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     const token = await this.getAccessToken();
     const res = await fetch(url, {
       ...init,
@@ -75,7 +100,9 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     });
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`Firestore API error (${res.status}): ${text.slice(0, 200)}`);
+      throw new Error(
+        `Firestore API error (${res.status}): ${text.slice(0, 200)}`
+      );
     }
     return (await res.json()) as T;
   }
@@ -83,28 +110,45 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   private encodeDoc<T extends object>(obj: T): {
     fields: Record<string, unknown>;
   } {
-    // Store serialized JSON payload alongside indexed scalar keys for clean schema evolution
     const payload = JSON.stringify(obj);
     const fields: Record<string, unknown> = {
       payload: { stringValue: payload },
     };
-    const record = obj as Record<string, unknown>;
-    if (typeof record.id === "string") {
-      fields.id = { stringValue: record.id };
+    const r = obj as Record<string, unknown>;
+    const stringFields = [
+      "id",
+      "userId",
+      "type",
+      "category",
+      "status",
+      "lostReportId",
+      "foundReportId",
+      "lostUserId",
+      "foundUserId",
+      "matchId",
+      "claimantId",
+      "finderId",
+      "createdAt",
+      "updatedAt",
+    ];
+    for (const key of stringFields) {
+      if (typeof r[key] === "string") {
+        fields[key] = { stringValue: r[key] as string };
+      }
     }
-    if (typeof record.email === "string") {
-      fields.email = { stringValue: record.email.toLowerCase() };
+    if (typeof r.email === "string") {
+      fields.email = { stringValue: r.email.toLowerCase() };
     }
-    if (typeof record.userId === "string") {
-      fields.userId = { stringValue: record.userId };
+    if (typeof r.isDemo === "boolean") {
+      fields.isDemo = { booleanValue: r.isDemo };
     }
-    if (typeof record.createdAt === "string") {
-      fields.createdAt = { stringValue: record.createdAt };
+    if (typeof r.read === "boolean") {
+      fields.read = { booleanValue: r.read };
     }
     return { fields };
   }
 
-  private decodeDoc<T>(doc: { fields?: { payload?: { stringValue?: string } } }): T {
+  private decodeDoc<T>(doc: FirestoreDoc): T {
     const raw = doc.fields?.payload?.stringValue;
     if (!raw) {
       throw new Error("Malformed Firestore document missing payload field.");
@@ -114,11 +158,15 @@ export class FirestoreStorageAdapter implements StorageAdapter {
 
   private async putDoc<T extends { id: string }>(
     collection: string,
-    record: T
+    record: T,
+    expectedUpdateTime?: string
   ): Promise<T> {
+    const query = expectedUpdateTime
+      ? `?currentDocument.updateTime=${encodeURIComponent(expectedUpdateTime)}`
+      : "";
     const url = `${this.baseDocUrl}/${collection}/${encodeURIComponent(
       record.id
-    )}`;
+    )}${query}`;
     await this.requestJson(url, {
       method: "PATCH",
       body: JSON.stringify(this.encodeDoc(record)),
@@ -126,10 +174,10 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     return record;
   }
 
-  private async getDoc<T>(
+  private async getDocWithMeta<T>(
     collection: string,
     id: string
-  ): Promise<T | null> {
+  ): Promise<{ data: T; updateTime?: string } | null> {
     const token = await this.getAccessToken();
     const url = `${this.baseDocUrl}/${collection}/${encodeURIComponent(id)}`;
     const res = await fetch(url, {
@@ -140,10 +188,28 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     if (!res.ok) {
       throw new Error(`Firestore read failed (${res.status})`);
     }
-    const json = (await res.json()) as {
-      fields?: { payload?: { stringValue?: string } };
-    };
-    return this.decodeDoc<T>(json);
+    const json = (await res.json()) as FirestoreDoc;
+    return { data: this.decodeDoc<T>(json), updateTime: json.updateTime };
+  }
+
+  private async getDoc<T>(collection: string, id: string): Promise<T | null> {
+    const res = await this.getDocWithMeta<T>(collection, id);
+    return res ? res.data : null;
+  }
+
+  private async deleteDoc(collection: string, id: string): Promise<boolean> {
+    const token = await this.getAccessToken();
+    const url = `${this.baseDocUrl}/${collection}/${encodeURIComponent(id)}`;
+    const res = await fetch(url, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (res.status === 404) return false;
+    if (!res.ok) {
+      throw new Error(`Firestore delete failed (${res.status})`);
+    }
+    return true;
   }
 
   private async listCollection<T>(
@@ -151,16 +217,60 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     pageSize = 200
   ): Promise<T[]> {
     const url = `${this.baseDocUrl}/${collection}?pageSize=${pageSize}`;
-    const res = await this.requestJson<{
-      documents?: Array<{ fields?: { payload?: { stringValue?: string } } }>;
-    }>(url);
+    const res = await this.requestJson<{ documents?: FirestoreDoc[] }>(url);
     return (res.documents || []).map((doc) => this.decodeDoc<T>(doc));
+  }
+
+  private async queryEqual<T>(
+    collection: string,
+    field: string,
+    value: string | boolean,
+    limit = 200
+  ): Promise<T[]> {
+    const typedValue =
+      typeof value === "boolean"
+        ? { booleanValue: value }
+        : { stringValue: value };
+
+    const url = `${this.baseDocUrl}:runQuery`;
+    const rows = await this.requestJson<Array<{ document?: FirestoreDoc }>>(
+      url,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: collection }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: field },
+                op: "EQUAL",
+                value: typedValue,
+              },
+            },
+            limit,
+          },
+        }),
+      }
+    );
+
+    const results: T[] = [];
+    for (const row of rows) {
+      if (row.document?.fields?.payload?.stringValue) {
+        results.push(this.decodeDoc<T>(row.document));
+      }
+    }
+    return results;
   }
 
   async findUserByEmail(email: string): Promise<UserRecord | null> {
     const normalized = email.trim().toLowerCase();
-    const users = await this.listCollection<UserRecord>("users", 500);
-    return users.find((u) => u.email.toLowerCase() === normalized) ?? null;
+    const users = await this.queryEqual<UserRecord>(
+      "users",
+      "email",
+      normalized,
+      5
+    );
+    return users[0] ?? null;
   }
 
   async findUserById(id: string): Promise<UserRecord | null> {
@@ -176,8 +286,7 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async listDemoUsers(): Promise<UserRecord[]> {
-    const users = await this.listCollection<UserRecord>("users", 200);
-    return users.filter((u) => Boolean(u.isDemo));
+    return this.queryEqual<UserRecord>("users", "isDemo", true, 50);
   }
 
   async createReport(report: ReportRecord): Promise<ReportRecord> {
@@ -188,15 +297,19 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     id: string,
     patch: Partial<ReportRecord>
   ): Promise<ReportRecord | null> {
-    const existing = await this.getReportById(id);
+    const existing = await this.getDocWithMeta<ReportRecord>("reports", id);
     if (!existing) return null;
     const updated: ReportRecord = {
-      ...existing,
+      ...existing.data,
       ...patch,
-      id: existing.id,
+      id: existing.data.id,
       updatedAt: new Date().toISOString(),
     };
-    return this.putDoc("reports", updated);
+    return this.putDoc("reports", updated, existing.updateTime);
+  }
+
+  async deleteReport(id: string): Promise<boolean> {
+    return this.deleteDoc("reports", id);
   }
 
   async getReportById(id: string): Promise<ReportRecord | null> {
@@ -204,7 +317,32 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async listReports(filter?: ReportFilter): Promise<ReportRecord[]> {
-    let list = await this.listCollection<ReportRecord>("reports", 300);
+    let list: ReportRecord[];
+    if (filter?.userId) {
+      list = await this.queryEqual<ReportRecord>(
+        "reports",
+        "userId",
+        filter.userId,
+        250
+      );
+    } else if (filter?.type) {
+      list = await this.queryEqual<ReportRecord>(
+        "reports",
+        "type",
+        filter.type,
+        250
+      );
+    } else if (filter?.category) {
+      list = await this.queryEqual<ReportRecord>(
+        "reports",
+        "category",
+        filter.category,
+        250
+      );
+    } else {
+      list = await this.listCollection<ReportRecord>("reports", 250);
+    }
+
     if (filter?.userId) list = list.filter((r) => r.userId === filter.userId);
     if (filter?.type) list = list.filter((r) => r.type === filter.type);
     if (filter?.category) list = list.filter((r) => r.category === filter.category);
@@ -215,6 +353,15 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async saveImage(image: ImageRecord): Promise<ImageRecord> {
+    const rawBytes = Buffer.from(image.dataBase64, "base64").length;
+    if (!this.gcsBucketName && rawBytes > MAX_STORED_IMAGE_BYTES) {
+      throw new Error(
+        `Image payload (${Math.round(rawBytes / 1024)} KB) exceeds the ${Math.round(
+          MAX_STORED_IMAGE_BYTES / 1024
+        )} KB Firestore inline document safety limit.`
+      );
+    }
+
     if (this.gcsBucketName) {
       const token = await this.getAccessToken();
       const objectName = `images/${image.id}`;
@@ -234,7 +381,6 @@ export class FirestoreStorageAdapter implements StorageAdapter {
       if (!res.ok) {
         throw new Error(`GCS image upload failed (${res.status})`);
       }
-      // Store metadata without duplicating large binary in Firestore
       await this.putDoc("images", { ...image, dataBase64: "" });
       return image;
     }
@@ -268,11 +414,19 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     id: string,
     patch: Partial<ImageRecord>
   ): Promise<ImageRecord | null> {
-    const existing = await this.getDoc<ImageRecord>("images", id);
+    const existing = await this.getDocWithMeta<ImageRecord>("images", id);
     if (!existing) return null;
-    const updated: ImageRecord = { ...existing, ...patch, id: existing.id };
-    await this.putDoc("images", updated);
+    const updated: ImageRecord = {
+      ...existing.data,
+      ...patch,
+      id: existing.data.id,
+    };
+    await this.putDoc("images", updated, existing.updateTime);
     return updated;
+  }
+
+  async deleteImage(id: string): Promise<boolean> {
+    return this.deleteDoc("images", id);
   }
 
   async createMatch(match: MatchRecord): Promise<MatchRecord> {
@@ -288,15 +442,15 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     id: string,
     patch: Partial<MatchRecord>
   ): Promise<MatchRecord | null> {
-    const existing = await this.getMatchById(id);
+    const existing = await this.getDocWithMeta<MatchRecord>("matches", id);
     if (!existing) return null;
     const updated: MatchRecord = {
-      ...existing,
+      ...existing.data,
       ...patch,
-      id: existing.id,
+      id: existing.data.id,
       updatedAt: new Date().toISOString(),
     };
-    return this.putDoc("matches", updated);
+    return this.putDoc("matches", updated, existing.updateTime);
   }
 
   async getMatchById(id: string): Promise<MatchRecord | null> {
@@ -307,24 +461,48 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     lostReportId: string,
     foundReportId: string
   ): Promise<MatchRecord | null> {
-    const all = await this.listAllMatches();
-    return (
-      all.find(
-        (m) =>
-          m.lostReportId === lostReportId && m.foundReportId === foundReportId
-      ) ?? null
+    const matches = await this.queryEqual<MatchRecord>(
+      "matches",
+      "lostReportId",
+      lostReportId,
+      100
     );
+    return matches.find((m) => m.foundReportId === foundReportId) ?? null;
+  }
+
+  async listMatchesByReportId(reportId: string): Promise<MatchRecord[]> {
+    const [asLost, asFound] = await Promise.all([
+      this.queryEqual<MatchRecord>("matches", "lostReportId", reportId, 100),
+      this.queryEqual<MatchRecord>("matches", "foundReportId", reportId, 100),
+    ]);
+    const map = new Map<string, MatchRecord>();
+    for (const m of [...asLost, ...asFound]) map.set(m.id, m);
+    return Array.from(map.values());
+  }
+
+  async deleteMatchesByReportId(reportId: string): Promise<number> {
+    const matches = await this.listMatchesByReportId(reportId);
+    let count = 0;
+    for (const m of matches) {
+      if (await this.deleteDoc("matches", m.id)) count += 1;
+    }
+    return count;
   }
 
   async listMatchesForUser(userId: string): Promise<MatchRecord[]> {
-    const all = await this.listAllMatches();
-    return all
-      .filter((m) => m.lostUserId === userId || m.foundUserId === userId)
-      .sort((a, b) => b.overallScore - a.overallScore);
+    const [asLost, asFound] = await Promise.all([
+      this.queryEqual<MatchRecord>("matches", "lostUserId", userId, 150),
+      this.queryEqual<MatchRecord>("matches", "foundUserId", userId, 150),
+    ]);
+    const map = new Map<string, MatchRecord>();
+    for (const m of [...asLost, ...asFound]) map.set(m.id, m);
+    return Array.from(map.values()).sort(
+      (a, b) => b.overallScore - a.overallScore
+    );
   }
 
   async listAllMatches(): Promise<MatchRecord[]> {
-    const list = await this.listCollection<MatchRecord>("matches", 300);
+    const list = await this.listCollection<MatchRecord>("matches", 250);
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
@@ -336,15 +514,15 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     id: string,
     patch: Partial<ClaimRecord>
   ): Promise<ClaimRecord | null> {
-    const existing = await this.getClaimById(id);
+    const existing = await this.getDocWithMeta<ClaimRecord>("claims", id);
     if (!existing) return null;
     const updated: ClaimRecord = {
-      ...existing,
+      ...existing.data,
       ...patch,
-      id: existing.id,
+      id: existing.data.id,
       updatedAt: new Date().toISOString(),
     };
-    return this.putDoc("claims", updated);
+    return this.putDoc("claims", updated, existing.updateTime);
   }
 
   async getClaimById(id: string): Promise<ClaimRecord | null> {
@@ -352,15 +530,25 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async getClaimByMatchId(matchId: string): Promise<ClaimRecord | null> {
-    const claims = await this.listCollection<ClaimRecord>("claims", 300);
-    return claims.find((c) => c.matchId === matchId) ?? null;
+    const claims = await this.queryEqual<ClaimRecord>(
+      "claims",
+      "matchId",
+      matchId,
+      5
+    );
+    return claims[0] ?? null;
   }
 
   async listClaimsForUser(userId: string): Promise<ClaimRecord[]> {
-    const claims = await this.listCollection<ClaimRecord>("claims", 300);
-    return claims
-      .filter((c) => c.claimantId === userId || c.finderId === userId)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const [asClaimant, asFinder] = await Promise.all([
+      this.queryEqual<ClaimRecord>("claims", "claimantId", userId, 150),
+      this.queryEqual<ClaimRecord>("claims", "finderId", userId, 150),
+    ]);
+    const map = new Map<string, ClaimRecord>();
+    for (const c of [...asClaimant, ...asFinder]) map.set(c.id, c);
+    return Array.from(map.values()).sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt)
+    );
   }
 
   async createNotification(
@@ -369,21 +557,29 @@ export class FirestoreStorageAdapter implements StorageAdapter {
     return this.putDoc("notifications", notification);
   }
 
-  async listNotificationsForUser(userId: string): Promise<NotificationRecord[]> {
-    const all = await this.listCollection<NotificationRecord>("notifications", 300);
-    return all
-      .filter((n) => n.userId === userId)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  async listNotificationsForUser(
+    userId: string
+  ): Promise<NotificationRecord[]> {
+    const list = await this.queryEqual<NotificationRecord>(
+      "notifications",
+      "userId",
+      userId,
+      150
+    );
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
   async markNotificationRead(
     id: string,
     userId: string
   ): Promise<NotificationRecord | null> {
-    const existing = await this.getDoc<NotificationRecord>("notifications", id);
-    if (!existing || existing.userId !== userId) return null;
-    const updated = { ...existing, read: true };
-    return this.putDoc("notifications", updated);
+    const existing = await this.getDocWithMeta<NotificationRecord>(
+      "notifications",
+      id
+    );
+    if (!existing || existing.data.userId !== userId) return null;
+    const updated = { ...existing.data, read: true };
+    return this.putDoc("notifications", updated, existing.updateTime);
   }
 
   async markAllNotificationsRead(userId: string): Promise<number> {
@@ -403,9 +599,31 @@ export class FirestoreStorageAdapter implements StorageAdapter {
   }
 
   async listAgentEvents(limit = 60): Promise<AgentEventRecord[]> {
-    const all = await this.listCollection<AgentEventRecord>("agentEvents", 300);
-    return all
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, limit);
+    const url = `${this.baseDocUrl}:runQuery`;
+    try {
+      const rows = await this.requestJson<Array<{ document?: FirestoreDoc }>>(
+        url,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            structuredQuery: {
+              from: [{ collectionId: "agentEvents" }],
+              orderBy: [
+                { field: { fieldPath: "createdAt" }, direction: "DESCENDING" },
+              ],
+              limit,
+            },
+          }),
+        }
+      );
+      return rows
+        .map((r) => (r.document ? this.decodeDoc<AgentEventRecord>(r.document) : null))
+        .filter((x): x is AgentEventRecord => Boolean(x));
+    } catch {
+      const all = await this.listCollection<AgentEventRecord>("agentEvents", 200);
+      return all
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+        .slice(0, limit);
+    }
   }
 }

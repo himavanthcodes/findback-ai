@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { verifySameOrigin } from "@/lib/auth/csrf";
 import { verifyPassword } from "@/lib/auth/password";
 import { checkRateLimit } from "@/lib/auth/rate-limit";
 import {
@@ -10,6 +11,9 @@ import { ensureDemoUsersSeeded, getStorage } from "@/lib/storage";
 import { loginSchema } from "@/lib/validation";
 
 export async function POST(req: Request) {
+  const csrfErr = verifySameOrigin(req);
+  if (csrfErr) return csrfErr;
+
   const ip = req.headers.get("x-forwarded-for") || "local";
   const limit = checkRateLimit(`auth:login:${ip}`, 20, 60_000);
   if (!limit.allowed) {

@@ -273,82 +273,132 @@ export function computeTimeCompatibility(
   return 0.15;
 }
 
+export function extractIndependentClues(privateText: string): string[] {
+  return privateText
+    .split(/[.;\n]+|\band\b/i)
+    .map((s) => s.trim())
+    .filter((s) => tokenize(s).length >= 2);
+}
+
 export function generateDeterministicQuestions(
   foundReport: ReportRecord
 ): VerificationQuestion[] {
+  const clues = extractIndependentClues(foundReport.privateCharacteristics);
   const questions: VerificationQuestion[] = [
     {
       id: "q_distinguishing",
       prompt:
-        "Describe any specific stickers, scratches, markings, engravings, or unique internal contents on this item that are not visible publicly.",
-      focusArea: "Distinguishing characteristics",
-    },
-    {
-      id: "q_contents_or_detail",
-      prompt: `Provide one specific detail about the ${foundReport.itemName}'s accessories, case, strap, or exact compartment contents.`,
-      focusArea: "Specific item detail",
-    },
-    {
-      id: "q_context",
-      prompt:
-        "Where exactly did you last use or place this item before realizing it was missing, and roughly what time?",
-      focusArea: "Loss context",
+        "Describe any unique additions, surface wear, engravings, or distinguishing details on this item and exactly where they appear.",
+      focusArea: "Distinguishing physical details",
     },
   ];
+
+  // Ask a second independent question when multiple clues or item-specific details exist
+  if (clues.length >= 2 || foundReport.category === "wallets_bags") {
+    questions.push({
+      id: "q_contents_or_detail",
+      prompt: `What specific accessories, case items, or contents belong with this ${foundReport.itemName}?`,
+      focusArea: "Accessories or contents",
+    });
+  }
+
+  if (clues.length >= 3) {
+    questions.push({
+      id: "q_context",
+      prompt:
+        "Describe the exact spot and approximate time you last had this item before noticing it was missing.",
+      focusArea: "Loss context",
+    });
+  }
+
   return questions;
 }
+
+const VAGUE_ANSWERS = new Set([
+  "yes",
+  "no",
+  "mine",
+  "its mine",
+  "it is mine",
+  "unknown",
+  "not sure",
+  "none",
+  "nothing",
+  "na",
+  "n/a",
+]);
 
 export function evaluateVerificationDeterministically(
   foundReport: ReportRecord,
   lostReport: ReportRecord,
   answers: Array<{ questionId: string; answer: string }>
 ): VerificationEvaluation {
-  const evidenceText = [
-    foundReport.privateCharacteristics,
-    foundReport.description,
-    foundReport.color,
-    foundReport.brand,
-    foundReport.location,
-  ].join(" ");
+  const cleanedAnswers = answers
+    .map((a) => a.answer.trim())
+    .filter((a) => a.length > 0);
+  const joinedAnswers = cleanedAnswers.join(" ");
 
-  const evidenceTokens = new Set(tokenize(evidenceText));
-  const privateTokens = tokenize(foundReport.privateCharacteristics);
-  const answerText = answers.map((a) => a.answer).join(" ");
-  const answerTokens = tokenize(answerText);
+  const privateTokens = Array.from(
+    new Set(tokenize(foundReport.privateCharacteristics))
+  );
+  // Exclude tokens already disclosed in the public listing so parroting public text does not count
+  const publicTokens = new Set(
+    tokenize(
+      `${foundReport.itemName} ${foundReport.description} ${foundReport.color} ${foundReport.brand}`
+    )
+  );
+  const secretEvidenceTokens = privateTokens.filter((t) => !publicTokens.has(t));
+  const evaluationTargets =
+    secretEvidenceTokens.length > 0 ? secretEvidenceTokens : privateTokens;
 
-  let privateHits = 0;
-  for (const tok of privateTokens) {
-    if (answerTokens.includes(tok)) privateHits += 1;
+  const insufficientEvidence = evaluationTargets.length < 2;
+  const isVagueSubmission =
+    cleanedAnswers.length === 0 ||
+    cleanedAnswers.every(
+      (ans) => VAGUE_ANSWERS.has(ans.toLowerCase()) || tokenize(ans).length < 2
+    );
+
+  if (isVagueSubmission) {
+    return {
+      recommendation: "mismatch",
+      confidenceBand: "low",
+      matchRatio: 0,
+      insufficientEvidence,
+      reviewerSummary:
+        "Claimant submitted vague or minimal answers without specific identifying details. Human review required.",
+      evaluatedBy: "deterministic",
+      evaluatedAt: new Date().toISOString(),
+    };
   }
-  const privateRatio =
-    privateTokens.length > 0 ? privateHits / privateTokens.length : 0;
 
-  let generalHits = 0;
-  for (const tok of answerTokens) {
-    if (evidenceTokens.has(tok)) generalHits += 1;
+  const answerTokens = new Set(tokenize(joinedAnswers));
+  let secretHits = 0;
+  for (const tok of evaluationTargets) {
+    if (answerTokens.has(tok)) secretHits += 1;
   }
-  const generalRatio =
-    answerTokens.length > 0 ? generalHits / Math.min(10, answerTokens.length) : 0;
 
-  // Also check if claimant mentioned location near found location
+  const secretRatio =
+    evaluationTargets.length > 0 ? secretHits / evaluationTargets.length : 0;
+
   const locScore = computeLocationCompatibility(
-    answerText + " " + lostReport.location,
+    joinedAnswers + " " + lostReport.location,
     foundReport.location
   );
 
   const matchRatio = Number(
-    Math.min(1, privateRatio * 0.6 + generalRatio * 0.25 + locScore * 0.15).toFixed(
-      3
-    )
+    Math.min(1, secretRatio * 0.85 + locScore * 0.15).toFixed(3)
   );
 
   let recommendation: VerificationEvaluation["recommendation"] = "uncertain";
   let confidenceBand: VerificationEvaluation["confidenceBand"] = "medium";
 
-  if (matchRatio >= 0.45) {
+  if (insufficientEvidence) {
+    recommendation = secretRatio >= 0.5 ? "uncertain" : "mismatch";
+    confidenceBand = "low";
+  } else if (secretRatio >= 0.5 && matchRatio >= 0.52) {
     recommendation = "likely_owner";
-    confidenceBand = matchRatio >= 0.68 ? "high" : "medium";
-  } else if (matchRatio < 0.2) {
+    confidenceBand = secretRatio >= 0.75 ? "high" : "medium";
+  } else if (secretRatio < 0.2) {
     recommendation = "mismatch";
     confidenceBand = "low";
   }
@@ -357,11 +407,12 @@ export function evaluateVerificationDeterministically(
     recommendation,
     confidenceBand,
     matchRatio,
-    reviewerSummary: `Deterministic evidence evaluation (AI offline/fallback): ${(
-      matchRatio * 100
-    ).toFixed(
-      0
-    )}% token alignment with private characteristics. Human finder confirmation required before handover.`,
+    insufficientEvidence,
+    reviewerSummary: insufficientEvidence
+      ? "Private evidence on the found report is limited; escalated for careful human finder confirmation."
+      : `Conservative evidence check: ${(secretRatio * 100).toFixed(
+          0
+        )}% private-clue alignment (excluding public listing text). Finder approval remains mandatory.`,
     evaluatedBy: "deterministic",
     evaluatedAt: new Date().toISOString(),
   };

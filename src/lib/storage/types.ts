@@ -28,6 +28,7 @@ export interface StorageDiagnostics {
 
 export interface StorageAdapter {
   getDiagnostics(): StorageDiagnostics;
+  ping(): Promise<{ ok: boolean; detail: string }>;
 
   // Users
   findUserByEmail(email: string): Promise<UserRecord | null>;
@@ -41,6 +42,7 @@ export interface StorageAdapter {
     id: string,
     patch: Partial<ReportRecord>
   ): Promise<ReportRecord | null>;
+  deleteReport(id: string): Promise<boolean>;
   getReportById(id: string): Promise<ReportRecord | null>;
   listReports(filter?: ReportFilter): Promise<ReportRecord[]>;
 
@@ -51,6 +53,7 @@ export interface StorageAdapter {
     id: string,
     patch: Partial<ImageRecord>
   ): Promise<ImageRecord | null>;
+  deleteImage(id: string): Promise<boolean>;
 
   // Matches
   createMatch(match: MatchRecord): Promise<MatchRecord>;
@@ -63,6 +66,8 @@ export interface StorageAdapter {
     lostReportId: string,
     foundReportId: string
   ): Promise<MatchRecord | null>;
+  listMatchesByReportId(reportId: string): Promise<MatchRecord[]>;
+  deleteMatchesByReportId(reportId: string): Promise<number>;
   listMatchesForUser(userId: string): Promise<MatchRecord[]>;
   listAllMatches(): Promise<MatchRecord[]>;
 

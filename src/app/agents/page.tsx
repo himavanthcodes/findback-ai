@@ -8,6 +8,7 @@ interface AgentEventsResponse {
   events: AgentEventRecord[];
   gemini: {
     configured: boolean;
+    generationReady?: boolean;
     status: string;
     primaryModel: string;
     fallbackModel: string;
@@ -58,11 +59,11 @@ export default function AgentsPage() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-extrabold text-slate-900 sm:text-3xl">
-            Multi-Agent Activity Timeline
+            Multi-Agent Activity Monitor
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            Live backend execution log of Item Intelligence, Match Detective,
-            Ownership Verification, and Recovery Coordinator agents.
+            Real backend execution timeline across Item Intelligence, Match
+            Detective, Ownership Verification, and Recovery Coordinator agents.
           </p>
         </div>
 
@@ -81,20 +82,23 @@ export default function AgentsPage() {
 
       {data && (
         <div className="grid gap-4 md:grid-cols-2">
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center gap-2 font-bold text-[#0f2544]">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center gap-2 font-bold text-[#0b1d3a]">
               <Sparkles className="h-5 w-5 text-[#0d9488]" aria-hidden="true" />
-              <h2>Gemini Provider Status: {data.gemini.status}</h2>
+              <h2>Gemini Provider: {data.gemini.status}</h2>
             </div>
             <p className="mt-1 text-sm text-slate-700">{data.gemini.message}</p>
             <p className="mt-2 text-xs text-slate-500">
               Primary: {data.gemini.primaryModel} • Fallback:{" "}
               {data.gemini.fallbackModel}
+              {data.gemini.activeModelUsed
+                ? ` • Active: ${data.gemini.activeModelUsed}`
+                : ""}
             </p>
           </div>
 
-          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex items-center gap-2 font-bold text-[#0f2544]">
+          <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs">
+            <div className="flex items-center gap-2 font-bold text-[#0b1d3a]">
               <Database className="h-5 w-5 text-[#0d9488]" aria-hidden="true" />
               <h2>Storage Adapter: {data.storage.mode}</h2>
             </div>
@@ -123,11 +127,11 @@ export default function AgentsPage() {
           {data?.events.map((evt) => (
             <li
               key={evt.id}
-              className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm"
+              className="rounded-2xl border border-slate-200 bg-white p-4 shadow-xs"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-lg bg-[#0f2544] px-2.5 py-1 text-xs font-bold text-white">
+                  <span className="rounded-lg bg-[#0b1d3a] px-2.5 py-1 text-xs font-bold text-white">
                     {evt.agentName}
                   </span>
                   <span
@@ -151,6 +155,16 @@ export default function AgentsPage() {
                 </span>
               </div>
               <p className="mt-2 text-sm text-slate-800">{evt.summary}</p>
+              {evt.details && Object.keys(evt.details).length > 0 && (
+                <details className="mt-2 text-xs text-slate-600">
+                  <summary className="cursor-pointer font-semibold text-slate-700">
+                    Execution telemetry
+                  </summary>
+                  <pre className="mt-1 overflow-x-auto rounded-lg bg-slate-50 p-2 text-[11px]">
+                    {JSON.stringify(evt.details, null, 2)}
+                  </pre>
+                </details>
+              )}
             </li>
           ))}
         </ol>
